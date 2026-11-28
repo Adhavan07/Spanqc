@@ -253,19 +253,21 @@ function buildSegmentationPipelineTS(params: {
     isComparisonMode,
   } = params;
 
-  const MODULE_TITLES: Record<string, string> = {
-    "1": "Module 1: Fuse Box FB1 & Power Distribution",
-    "2": "Module 2: CMCU Master Machine Controller",
-    "3": "Module 3: Engine ECU, Starter & Alternator",
-    "4": "Module 4: Cabin, Lighting & Electrical Circuitry",
-    "5": "Module 5: Hydraulic & Transmission Controls",
-    "6": "Module 6: Auxiliary Systems & Attachments",
-    "7": "Module 7: CA30 Chassis Controller & CN-93",
-    "8": "Module 8: Front Instrument Cluster & Displays",
-    "9": "Module 9: Boom & Bucket Sensors",
-    "10": "Module 10: Wiper, Washer & HVAC Control",
-    "11": "Module 11: Main Harness Spine & Bulkhead",
-    "12": "Module 12: CCR Auxiliary Relay Matrix",
+  const deriveModuleTitle = (modNum: string, sheetCode: string, fSeg: string): string => {
+    const zoneLabel: Record<string, string> = {
+      FB1_FUSEBOX: "Power Distribution & Fuse Bus",
+      CMCU_CONTROLLER: "Master Controller & Logic I/O",
+      ENGINE_POWER: "Primary Power, Starter & Feeders",
+      CABIN_LIGHTING: "Control Switches, Panel & Lighting",
+      HYDRAULIC_TRANS: "Actuators, Solenoids & Drive Control",
+      CHASSIS_CA30: "Controller Interconnects & Connectors",
+      RELAYS_AUX: "Auxiliary Relay Matrix",
+      GENERAL: "Electrical Circuitry",
+    };
+    const label = zoneLabel[fSeg] || "Electrical Circuitry";
+    return sheetCode && sheetCode !== modNum
+      ? `Module ${modNum}: ${label} [${sheetCode}]`
+      : `Module ${modNum}: ${label}`;
   };
 
   const classifySeg = (code: string, txt: string): string => {
@@ -332,7 +334,7 @@ function buildSegmentationPipelineTS(params: {
       if (!moduleMap.has(mod)) {
         moduleMap.set(mod, {
           module_number: mod,
-          module_title: MODULE_TITLES[mod] || `Module ${mod}: Electrical Subsystem (${h.code})`,
+          module_title: deriveModuleTitle(mod, h.code, fSeg),
           pages: [],
           sheet_codes: [],
           output_sheets: new Set<string>(),
@@ -364,7 +366,7 @@ function buildSegmentationPipelineTS(params: {
     });
     moduleMap.set(mod, {
       module_number: mod,
-      module_title: MODULE_TITLES[mod] || `Module ${mod}: Electrical Subsystem`,
+      module_title: deriveModuleTitle(mod, sheetCode, fSeg),
       pages: [1],
       sheet_codes: [sheetCode],
       output_sheets: new Set<string>(outputSheetNames.slice(0, 10)),
@@ -384,7 +386,7 @@ function buildSegmentationPipelineTS(params: {
     if (!moduleMap.has(oMod)) {
       moduleMap.set(oMod, {
         module_number: oMod,
-        module_title: MODULE_TITLES[oMod] || `Module ${oMod}: Delivery Circuitry`,
+        module_title: deriveModuleTitle(oMod, oCode, fSeg),
         pages: [1],
         sheet_codes: [oCode],
         output_sheets: new Set<string>([sname]),
@@ -459,7 +461,7 @@ function buildSegmentationPipelineTS(params: {
     if (!moduleMap.has(modNum)) {
       moduleMap.set(modNum, {
         module_number: modNum,
-        module_title: MODULE_TITLES[modNum] || `Module ${modNum}`,
+        module_title: deriveModuleTitle(modNum, sheetCode, fSeg),
         pages: [w.page || 1],
         sheet_codes: [sheetCode],
         output_sheets: new Set<string>(),

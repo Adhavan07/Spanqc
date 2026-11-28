@@ -488,7 +488,9 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
         elif findings or not specification_is_complete or (len(failed) > 0):
             overall = REVIEW
 
-        index = ComponentIndex()
+        index = ComponentIndex.from_detected(
+            in_scope=[c["designator"] for c in oem_components if c.get("designator")]
+        )
         disc, _ = detect_discipline("", filename=file.filename or "")
         scorecard = calculate_compliance_score(findings, total_observations=len(observations), overall_outcome=overall)
 

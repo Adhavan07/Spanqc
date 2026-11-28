@@ -130,20 +130,31 @@ def segment_drawing_package(
 
 _SHEET_CODE_RE = re.compile(r"\b(1\s*FB1-\d+|\d{1,2}-\d{1,2}(?:-\d{1,2})?)\b", re.I)
 
-MODULE_TITLES: Dict[str, str] = {
-    "1": "Module 1: Fuse Box FB1 & Power Distribution",
-    "2": "Module 2: CMCU Master Machine Controller",
-    "3": "Module 3: Engine ECU, Starter & Alternator",
-    "4": "Module 4: Cabin, Lighting & Electrical Circuitry",
-    "5": "Module 5: Hydraulic & Transmission Controls",
-    "6": "Module 6: Auxiliary Systems & Attachments",
-    "7": "Module 7: CA30 Chassis Controller & CN-93",
-    "8": "Module 8: Front Instrument Cluster & Displays",
-    "9": "Module 9: Boom & Bucket Sensors",
-    "10": "Module 10: Wiper, Washer & HVAC Control",
-    "11": "Module 11: Main Harness Spine & Bulkhead",
-    "12": "Module 12: CCR Auxiliary Relay Matrix",
-}
+
+def derive_module_title(
+    mod_num: str,
+    sheet_code: str = "",
+    func_seg: FunctionalSegment = FunctionalSegment.GENERAL,
+    components: Optional[List[str]] = None,
+) -> str:
+    """Derive a descriptive, data-driven module title from detected components and zone rather than vendor hardcoding."""
+    zone_labels = {
+        FunctionalSegment.FB1_FUSEBOX: "Power Distribution & Fuse Bus",
+        FunctionalSegment.CMCU_CONTROLLER: "Master Controller & Logic I/O",
+        FunctionalSegment.ENGINE_POWER: "Primary Power, Starter & Feeders",
+        FunctionalSegment.CABIN_LIGHTING: "Control Switches, Panel & Lighting",
+        FunctionalSegment.HYDRAULIC_TRANS: "Actuators, Solenoids & Drive Control",
+        FunctionalSegment.CHASSIS_CA30: "Controller Interconnects & Connectors",
+        FunctionalSegment.RELAYS_AUX: "Auxiliary Relay Matrix",
+        FunctionalSegment.GENERAL: "Electrical Circuitry",
+    }
+    label = zone_labels.get(func_seg, "Electrical Circuitry")
+    comps = [c for c in (components or []) if c][:3]
+    if comps:
+        return f"Module {mod_num}: {label} ({', '.join(comps)})"
+    if sheet_code and sheet_code != mod_num:
+        return f"Module {mod_num}: {label} [{sheet_code}]"
+    return f"Module {mod_num}: {label}"
 
 
 def extract_module_and_sheet_code(text: str, fallback_name: str = "") -> Tuple[str, str]:
@@ -226,7 +237,8 @@ def run_hierarchical_segmentation_and_tracing(
 
         mod_num, sheet_code = extract_module_and_sheet_code(text_raw, pname)
         func_seg = classify_sheet_segment(sheet_code, text_raw)
-        mod_title = MODULE_TITLES.get(mod_num, f"Module {mod_num}: Electrical Subsystem ({sheet_code})")
+        page_comps = detect_components_from_text_lines(lines, sheet_name=f"Page {pnum} ({sheet_code})")
+        mod_title = derive_module_title(mod_num, sheet_code, func_seg, [pc.designator for pc in page_comps])
 
         # Identify matched output sheets by module/sheet code
         matched_out = [
@@ -234,8 +246,7 @@ def run_hierarchical_segmentation_and_tracing(
             if sheet_code.lower() in s.lower() or f"{mod_num}-" in s.lower() or (mod_num == "1" and "fb1" in s.lower())
         ]
 
-        # Detect all components on this page using reference circuit symbols + VDH ontology
-        page_comps = detect_components_from_text_lines(lines, sheet_name=f"Page {pnum} ({sheet_code})")
+        # Track components on this page for cross-sheet tracing
         for pc in page_comps:
             comp_locations.setdefault(pc.designator.upper(), []).append(f"M{mod_num}/P{pnum} ({sheet_code})")
 
@@ -440,7 +451,7 @@ def run_hierarchical_segmentation_and_tracing(
     for sname in output_sheet_names or []:
         o_mod, o_code = extract_module_and_sheet_code("", sname)
         o_seg = classify_sheet_segment(o_code, sname)
-        o_title = MODULE_TITLES.get(o_mod, f"Module {o_mod}: Delivery Circuitry ({o_code})")
+        o_title = derive_module_title(o_mod, o_code, o_seg)
         if o_mod not in module_map:
             module_map[o_mod] = {
                 "module_number": o_mod,
@@ -495,7 +506,12 @@ def run_hierarchical_segmentation_and_tracing(
             sh = str(ow.get("source") or ow.get("sheet") or "Sheet 1")
             mod_num, sheet_code = extract_module_and_sheet_code("", sh)
             func_seg = classify_sheet_segment(sheet_code, sh)
-            mod_title = MODULE_TITLES.get(mod_num, f"Module {mod_num}: Output Package")
+            mod_title = derive_module_title(
+                mod_num,
+                sheet_code,
+                func_seg,
+                [str(ow.get("source_comp") or ow.get("dest_comp") or "")],
+            )
             if mod_num not in module_map:
                 module_map[mod_num] = {
                     "module_number": mod_num,

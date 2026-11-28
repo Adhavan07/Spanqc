@@ -38,3 +38,5 @@ def test_classification_classes():
     assert classify_destination("KL30", idx) == DestClass.BLUE
     assert classify_destination("CZZZ:CN-1(2)", idx) == DestClass.GREY
     assert classify_destination(None, idx) == DestClass.GREY and classify_destination("  ", idx) == DestClass.GREY
+    empty_idx = ComponentIndex()
+    assert classify_destination("CA30:CN-93(1)", empty_idx) == DestClass.GREY
