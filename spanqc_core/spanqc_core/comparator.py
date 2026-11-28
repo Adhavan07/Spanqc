@@ -207,6 +207,7 @@ def analyze_output_package(
     output_filename: Optional[str] = None,
     output_manifest: Optional[Dict[str, Any]] = None,
     oem_filename: str = "INPUT.pdf",
+    vision_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Unpack and validate Output SVG component sheets + JPG validated output sheets one by one,
     then compare against Input OEM wires/components with full root-cause and node-ref diagnostics."""
@@ -369,6 +370,38 @@ def analyze_output_package(
                     "fuses_detected": sheet_fuses,
                 })
 
+    # 2B. Option A (with Option B fallback): Run vision extraction on JPG outputs lacking a vector SVG
+    ai_read_jpg_sheets: List[str] = []
+    for stem, (jpg_name, jpg_data) in sorted(jpg_entries.items()):
+        if stem in svg_entries or not jpg_data or vision_client is None:
+            continue
+        page_counter += 1
+        mt = "image/png" if jpg_name.lower().endswith(".png") else ("image/webp" if jpg_name.lower().endswith(".webp") else "image/jpeg")
+        try:
+            from .extract import extract_sheet
+            res = extract_sheet(vision_client, jpg_data, mt, page=page_counter, prompt_version="extract_v1")
+            if res.ok and res.observations:
+                ai_read_jpg_sheets.append(jpg_name)
+                for o in res.observations:
+                    human_wires.append({
+                        "wire_no": o.wire_no,
+                        "colour": o.colour,
+                        "size_mm2": o.size,
+                        "source": jpg_name,
+                        "source_comp": o.source or res.sheet_name or jpg_name,
+                        "destination": o.destination,
+                        "dest_comp": o.destination,
+                        "page": page_counter,
+                        "evidence_text": o.evidence,
+                        "extraction_source": "AI-read",
+                        "confidence": round(min(0.85, float(o.confidence or 0.75)), 2),
+                        "is_malformed": o.confidence == 0.0,
+                        "malformed_reason": "AI-read unverified/malformed label" if o.confidence == 0.0 else "",
+                        "fuses_detected": [],
+                    })
+        except Exception:
+            pass
+
     # 3. Also process manifest extractedLines (captures SVGs when raw binary exceeds payload threshold)
     manifest_lines = (output_manifest or {}).get("extractedLines") or []
     if manifest_lines:
@@ -477,6 +510,7 @@ def analyze_output_package(
             "unpaired_svgs": unpaired_svgs,
             "unpaired_jpgs": unpaired_jpgs,
             "validated_jpgs": validated_jpg_sheets,
+            "ai_read_jpgs": ai_read_jpg_sheets,
         },
     }
 

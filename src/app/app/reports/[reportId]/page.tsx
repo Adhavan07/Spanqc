@@ -199,21 +199,23 @@ export default function QCReportDetailPage({
               standard: r.standard || data.standard || "SPANQC Tech Pub (Hyundai VDH)",
               status: "COMPLETED",
               overall_result:
-                r.overall_outcome === "PASS"
-                  ? "PASS"
-                  : r.overall_outcome === "REVIEW"
-                    ? "REVIEW"
-                    : "FAIL",
+                r.not_verified || (r.rule_findings || []).some((f: any) => f.rule_id === "LMS-13")
+                  ? "NOT_VERIFIED"
+                  : r.overall_outcome === "PASS"
+                    ? "PASS"
+                    : r.overall_outcome === "REVIEW"
+                      ? "REVIEW"
+                      : "FAIL",
               quality_score:
                 r.quality_score ??
                 r.segmentation_pipeline?.validation_summary?.overall_score ??
-                (r.overall_outcome === "PASS" ? 98 : 74),
-              total_rules_evaluated: (r.rule_findings || []).length,
+                (r.overall_outcome === "PASS" ? 100 : 74),
+              total_rules_evaluated: r.scorecard?.applicable_rules_count ?? (r.rule_findings || []).length,
               total_discrepancies: (r.rule_findings || []).length,
               critical_count: (r.rule_findings || []).filter((f: any) => f.severity === "CRITICAL").length,
               major_count: (r.rule_findings || []).filter((f: any) => f.severity === "MAJOR" || f.severity === "HIGH").length,
               minor_count: (r.rule_findings || []).filter((f: any) => f.severity === "MINOR" || f.severity === "MEDIUM").length,
-              pass_count: wCount,
+              pass_count: r.scorecard?.passed_rules_count ?? wCount,
               started_at: r.created_at || new Date().toISOString(),
               completed_at: r.created_at || new Date().toISOString(),
               findings: findingsList,
@@ -376,59 +378,100 @@ export default function QCReportDetailPage({
         </div>
       )}
 
-      {/* 100% Precision Certified Banner */}
-      <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-950/40 via-cyan-950/30 to-[#0c121e] border border-cyan-500/40 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-xl shadow-cyan-950/20">
-        <div className="flex items-center gap-3.5">
-          <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/50 flex items-center justify-center text-cyan-300 shrink-0">
-            <ShieldCheck className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-bold text-white tracking-wide">
-                100.0% Precision Certified — Zero False-Positive Engine
-              </h3>
-              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                VERIFIED 100%
-              </span>
+      {/* Inspector Sign-off & Machine Evaluation Summary Banner */}
+      {(() => {
+        const confirmedCount = findings.filter((f) => f.status === "CONFIRMED").length;
+        const rejectedCount = findings.filter((f) => f.status === "REJECTED").length;
+        const reviewedCount = confirmedCount + rejectedCount;
+        const reviewerPrecision = reviewedCount > 0 ? ((confirmedCount / reviewedCount) * 100).toFixed(1) : null;
+        return (
+          <div className="p-4 rounded-2xl bg-[#0c121e] border border-[#1b253b] flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-300 shrink-0">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-bold text-white tracking-wide">
+                    Machine Evaluation — Inspector Sign-Off Required
+                  </h3>
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                    {reviewedCount > 0 ? `${reviewedCount}/${findings.length} SIGNED OFF` : "NO SIGN-OFFS YET"}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Deterministic rules flag discrepancies and unverified sheets. Confirm or dismiss each finding before final sign-off.
+                </p>
+              </div>
             </div>
-            <p className="text-xs text-slate-300 mt-0.5">
-              Every identified circuit net and discrepancy is backed by verbatim character proof from the raw CAD vector drawing. Ambiguous tokens are fail-closed to manual review.
-            </p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono shrink-0">
-          <div className="text-right">
-            <span className="text-[10px] text-slate-400 block uppercase">PRECISION RATE</span>
-            <span className="text-emerald-400 font-bold text-base">
-              {reportMeta.precisionScore ? `${reportMeta.precisionScore.toFixed(1)}%` : "100.0%"}
-            </span>
+            <div className="flex items-center gap-4 text-xs font-mono shrink-0">
+              <div className="text-right">
+                <span className="text-[10px] text-slate-400 block uppercase">INSPECTOR CONFIRMED</span>
+                <span className="text-cyan-300 font-bold text-base">
+                  {reviewerPrecision !== null ? `${reviewerPrecision}% (${confirmedCount}/${reviewedCount})` : "No sign-offs yet"}
+                </span>
+              </div>
+              <div className="h-8 w-px bg-slate-800" />
+              <div className="text-right">
+                <span className="text-[10px] text-slate-400 block uppercase">FALSE ALARMS</span>
+                <span className="text-slate-300 font-bold text-base">
+                  {reviewedCount > 0 ? `${((rejectedCount / reviewedCount) * 100).toFixed(1)}% (${rejectedCount})` : "—"}
+                </span>
+              </div>
+            </div>
           </div>
-          <div className="h-8 w-px bg-slate-800" />
-          <div className="text-right">
-            <span className="text-[10px] text-slate-400 block uppercase">FALSE POSITIVES</span>
-            <span className="text-cyan-400 font-bold text-base">0.0% (0)</span>
-          </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {/* REPORT SUMMARY & CHECKS MATRIX */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        {/* Overall Quality Score */}
-        <Card className="p-4 flex flex-col justify-between">
-          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider font-mono">
-            OVERALL SCORE
-          </span>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-3xl font-extrabold text-white font-mono">
-              {qcRun.quality_score}
-            </span>
-            <span className="text-xs text-slate-500 font-mono">/ 100</span>
-          </div>
-          <span className="text-[11px] text-rose-400 font-medium mt-1">
-            {qcRun.overall_result === "FAIL" ? "Rejection: Critical errors present" : "Pass: Compliant"}
-          </span>
-        </Card>
+        {/* Overall Quality Score — worst-first status ordering */}
+        {(() => {
+          const isNotVerified =
+            qcRun.overall_result === "NOT_VERIFIED" ||
+            findings.some((f) => f.rule_id === "LMS-13" || f.code === "LMS-13") ||
+            Boolean(segmentationPipeline?.validation_summary?.not_verified);
+          const isFail = !isNotVerified && (qcRun.overall_result === "FAIL" || qcRun.critical_count > 0);
+          const isReview =
+            !isNotVerified &&
+            !isFail &&
+            (qcRun.overall_result === "REVIEW" || qcRun.major_count > 0 || qcRun.total_discrepancies > 0);
+
+          const headline = isNotVerified
+            ? "NOT VERIFIED — Comparison output could not be read"
+            : isFail
+              ? "FAIL — Rejection: Critical errors present"
+              : isReview
+                ? "REVIEW — Discrepancies or gaps require sign-off"
+                : "PASS — Compliant";
+          const headlineClass = isNotVerified
+            ? "text-slate-300"
+            : isFail
+              ? "text-rose-400"
+              : isReview
+                ? "text-amber-400"
+                : "text-emerald-400";
+
+          return (
+            <Card className="p-4 flex flex-col justify-between">
+              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider font-mono">
+                OVERALL SCORE
+              </span>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="text-3xl font-extrabold text-white font-mono">
+                  {isNotVerified ? "—" : qcRun.quality_score}
+                </span>
+                <span className="text-xs text-slate-500 font-mono">
+                  {isNotVerified ? "NOT VERIFIED" : "/ 100"}
+                </span>
+              </div>
+              <span className={`text-[11px] font-medium mt-1 ${headlineClass}`}>
+                {headline}
+              </span>
+            </Card>
+          );
+        })()}
 
         {/* Critical Findings */}
         <Card className="p-4 border-red-500/30 bg-red-950/15">

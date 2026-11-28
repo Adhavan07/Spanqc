@@ -26,7 +26,7 @@ from .segmenter import run_hierarchical_segmentation_and_tracing
 from .standards.disciplines import detect_discipline
 from .svg_truth import malformed_labels
 from .symbols import detect_components_from_svg, detect_components_from_text_lines, enrich_finding_diagnostics
-from .wirecodes import WireLabel, norm_colour
+from .wirecodes import WireLabel, colour_is_valid, norm_colour
 
 MAX_BYTES = 100 * 1024 * 1024
 MAX_PAGES = 100
@@ -76,7 +76,7 @@ def _extract_pdf_page_geometry(page) -> dict:
     except Exception:
         pass
 
-    return {"segments": segs, "text_items": text_items}
+    return {"segments": segs, "text_items": text_items, "width": float(page.rect.width), "height": float(page.rect.height)}
 
 
 def _dedup_findings(findings_list: List[dict]) -> List[dict]:
@@ -406,10 +406,17 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
                             confidence=1.0, evidence=l, page=n
                         ))
                     else:
-                        m = re.match(r'^(\d+(?:\.\d+)?)\s*([A-Za-z/]{1,6})$', l)
-                        if m and len(m.group(2)) <= 4 and norm_colour(m.group(2)):
+                        m = re.match(r'^(\d+(?:\.\d+)?)(\s*)([A-Za-z/]{1,6})$', l)
+                        # Accept only: a real colour code + a STANDARD conductor size (mm2) written either
+                        # with a decimal point ('0.75R') or a space ('1.5 WH'). Bare '30b' / '87a' / '5B'
+                        # are terminal or wire-number names, not conductor sizes.
+                        _STD_MM2 = {0.22, 0.3, 0.35, 0.5, 0.75, 0.85, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0,
+                                    4.0, 5.0, 6.0, 8.0, 10.0, 16.0, 25.0, 35.0, 50.0}
+                        if (m and colour_is_valid(norm_colour(m.group(3)))
+                                and float(m.group(1)) in _STD_MM2
+                                and ("." in m.group(1) or m.group(2))):
                             pdf_obs.append(Observation(
-                                wire_no=None, colour=norm_colour(m.group(2)), size=m.group(1),
+                                wire_no=None, colour=norm_colour(m.group(3)), size=m.group(1),
                                 source=page.name or "INPUT.pdf", destination=None,
                                 confidence=0.8, evidence=l, page=n
                             ))
@@ -444,7 +451,25 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
         overall, findings = evaluate(observations, expected, specification_is_complete=specification_is_complete,
                                      total_pages=len(pages), processed_pages=processed, failed_pages=failed)
 
-        # Merge deterministic font & malformed label findings
+        # Check title-block vs filename module/sheet disagreement (Issue #5)
+        from .segmenter import extract_title_block_text, _parse_code_tokens
+        for n_pg, pg_obj in enumerate(pages, start=1):
+            geom_obj = getattr(pg_obj, "geometry", None)
+            tb_txt = extract_title_block_text(geom_obj)
+            tb_hit = _parse_code_tokens(tb_txt, allow_single_int=False) if tb_txt else None
+            fn_hit = _parse_code_tokens(getattr(pg_obj, "name", "") or (file.filename or ""), allow_single_int=False)
+            if tb_hit and fn_hit and (tb_hit[0] != fn_hit[0] or tb_hit[1].upper() != fn_hit[1].upper()):
+                extra_findings.append(_finding(
+                    "LMS-14", "Title Block / Filename Mismatch", REVIEW,
+                    f"Page {n_pg}: title block '{tb_hit[1]}' disagrees with filename '{fn_hit[1]}'",
+                    "Bottom-right title block module/sheet identifier differs from uploaded sheet filename.",
+                    expected=f"Sheet {tb_hit[1]} (Module {tb_hit[0]})",
+                    detected=f"Filename {fn_hit[1]} (Module {fn_hit[0]})",
+                    evidence=f"TitleBlock={tb_hit[1]} | Filename={fn_hit[1]}",
+                    page=n_pg,
+                ))
+
+        # Merge deterministic font, malformed label, and title-block findings
         findings.extend(extra_findings)
 
         # Dual Comparative Analysis: Input OEM vs Output SVG Components + JPG Validated Output
@@ -469,8 +494,20 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
                 output_filename=output_filename,
                 output_manifest=output_manifest,
                 oem_filename=file.filename or "INPUT.pdf",
+                vision_client=client,
             )
             findings.extend(pkg_result["findings"])
+            if not pkg_result.get("human_wires"):
+                findings.append(_finding(
+                    "LMS-13", "Output Not Machine-Verifiable", REVIEW,
+                    "Output package has no readable wire data (image-only or empty)",
+                    "No SVG/text layer was found in the output, so no wire, colour, gauge or endpoint "
+                    "could be compared against the input. This sheet is NOT verified.",
+                    expected="SVG (vector) output sheets, or vision extraction enabled for JPG sheets",
+                    detected="0 output wires readable",
+                    evidence=output_filename or "output",
+                    page=1, confidence=1.0,
+                ))
             for comp in pkg_result["components_detected"]:
                 ck = (comp["sheet"], comp["designator"].upper())
                 if ck not in seen_oem_comps:
@@ -526,6 +563,7 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
             "standard": standard,
             "discipline": disc.value,
             "quality_score": scorecard.quality_score,
+            "not_verified": bool(comparison_mode and not (pkg_result or {}).get("human_wires")),
             "scorecard": {
                 "documentation_score": scorecard.documentation_score,
                 "symbol_compliance_score": scorecard.symbol_compliance_score,
@@ -534,6 +572,7 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
                 "electrical_safety_score": scorecard.electrical_safety_score,
                 "standards_compliance_score": scorecard.standards_compliance_score,
                 "quality_score": scorecard.quality_score,
+            "not_verified": bool(comparison_mode and not (pkg_result or {}).get("human_wires")),
                 "overall_outcome": scorecard.overall_outcome,
                 "applicable_rules_count": scorecard.applicable_rules_count,
                 "passed_rules_count": scorecard.passed_rules_count,

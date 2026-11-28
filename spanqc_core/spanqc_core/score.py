@@ -133,11 +133,19 @@ def calculate_compliance_score(
     manual_review_findings = [f for f in findings if f.get("human_review_required") is True]
 
     # Category deductions based on specific rule types
-    doc_deductions = sum(15 for f in findings if f.get("rule_id") in {"LMS-10", "LMS-11", "RULE-TB-005"})
+    doc_deductions = sum(
+        25 if f.get("rule_id") == "LMS-13" else 15
+        for f in findings
+        if f.get("rule_id") in {"LMS-10", "LMS-11", "LMS-13", "LMS-14", "RULE-TB-005"}
+    )
     sym_deductions = sum(20 for f in findings if f.get("rule_id") in {"RULE-NET-007"})
     conn_deductions = sum(25 for f in findings if f.get("rule_id") in {"LMS-01", "LMS-03", "RULE-CR-001"})
-    ident_deductions = sum(15 for f in findings if f.get("rule_id") in {"LMS-04", "LMS-05", "LMS-06", "LMS-08", "RULE-WG-001", "RULE-CC-001", "RULE-CC-003"})
-    safety_deductions = sum(30 for f in critical_findings)
+    ident_deductions = sum(
+        15
+        for f in findings
+        if f.get("rule_id") in {"LMS-04", "LMS-05", "LMS-06", "LMS-08", "LMS-09", "RULE-WG-001", "RULE-CC-001", "RULE-CC-003"}
+    )
+    safety_deductions = sum(30 for f in critical_findings) + sum(8 for f in major_findings) + sum(3 for f in minor_findings)
 
     doc_score = max(0.0, min(100.0, 100.0 - doc_deductions))
     sym_score = max(0.0, min(100.0, 100.0 - sym_deductions))
@@ -151,8 +159,13 @@ def calculate_compliance_score(
     quality_score = int(round(raw_composite))
 
     has_critical = len(critical_findings) > 0
+    is_output_unverified = any(f.get("rule_id") == "LMS-13" for f in findings)
 
-    if has_critical:
+    if is_output_unverified and not has_critical:
+        final_outcome = "REVIEW"
+        quality_score = 0
+        summary = "NOT VERIFIED: Output package contains no machine-readable wire data; comparison could not be verified."
+    elif has_critical:
         # Critical safety invariant: If a critical violation exists, result MUST be FAIL
         final_outcome = "FAIL"
         # Cap score so it visually reflects failure
@@ -160,13 +173,15 @@ def calculate_compliance_score(
         summary = f"CRITICAL NON-CONFORMITY: {len(critical_findings)} critical safety violations detected. Immediate engineering review required."
     elif len(findings) > 0 or overall_outcome == "REVIEW":
         final_outcome = "REVIEW"
+        if findings:
+            quality_score = min(quality_score, 95)
         summary = f"REVIEW REQUIRED: {len(major_findings)} major and {len(minor_findings)} minor findings require human inspector sign-off."
     else:
         final_outcome = "PASS"
         summary = "PASS: All verified engineering rules conform to drawing standard. Ready for reviewer sign-off."
 
     total_applicable = 12  # Base LMS & electrical rules
-    passed_rules = max(0, total_applicable - len({f.get("rule_id") for f in findings}))
+    passed_rules = 0 if is_output_unverified else max(0, total_applicable - len({f.get("rule_id") for f in findings}))
 
     return ComplianceScorecard(
         documentation_score=doc_score,

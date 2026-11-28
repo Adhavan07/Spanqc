@@ -22,7 +22,7 @@ export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
   variant?: "severity" | "status" | "result" | "neutral" | "ai" | "outline";
   severity?: FindingSeverity;
   status?: FindingStatus;
-  result?: "PASS" | "FAIL" | "REVIEW" | "PENDING";
+  result?: "PASS" | "FAIL" | "REVIEW" | "NOT_VERIFIED" | "PENDING";
   size?: "xs" | "sm" | "md";
   rounded?: "default" | "pill";
   showIcon?: boolean;
@@ -104,6 +104,25 @@ export function Badge({
         >
           {showIcon && <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
           <span>{children || "REVIEW"}</span>
+        </span>
+      );
+    }
+    if (result === "NOT_VERIFIED") {
+      return (
+        <span
+          className={twMerge(
+            clsx(
+              "inline-flex items-center tracking-wider uppercase border",
+              "bg-slate-700/30 text-slate-300 border-slate-500/40",
+              sizeClass[size],
+              radiusClass,
+              className
+            )
+          )}
+          {...props}
+        >
+          {showIcon && <HelpCircle className="w-3.5 h-3.5 text-slate-300 shrink-0" />}
+          <span>{children || "NOT VERIFIED"}</span>
         </span>
       );
     }

@@ -210,4 +210,93 @@ def test_pdf_vector_geometry_tracing_in_segmenter():
     assert "FB1" in lines[0]["from_node"]
     assert "CN-5" in lines[0]["to_node"]
     assert "CR99" not in lines[0]["from_node"] and "CR99" not in lines[0]["to_node"]
+    assert lines[0]["is_traced"] is True
+
+
+def test_pdf_untraced_wire_prints_unknown_and_title_block_priority():
+    from spanqc_core.segmenter import extract_module_and_sheet_code, run_hierarchical_segmentation_and_tracing
+
+    # Bottom-right title block must override top-left body text code (2-5) and filename
+    geom = {
+        "width": 1000.0,
+        "height": 800.0,
+        "segments": [],
+        "text_items": [
+            (100.0, 100.0, "see ref 2-5"),
+            (850.0, 720.0, "4-3"),
+        ],
+    }
+    mod_num, sheet_code = extract_module_and_sheet_code("see ref 2-5\n99A WH 1.5", fallback_name="page1.pdf", geometry=geom)
+    assert (mod_num, sheet_code) == ("4", "4-3")
+
+    # Wire with no connected drawing segments must report 'unknown' endpoints & is_traced=False
+    seg = run_hierarchical_segmentation_and_tracing(
+        input_pages=[{
+            "page_number": 1,
+            "name": "page1.pdf",
+            "text_raw": "99A WH 1.5\nCR99",
+            "geometry": {
+                "width": 1000.0,
+                "height": 800.0,
+                "segments": [],
+                "text_items": [(850.0, 720.0, "4-3"), (200.0, 200.0, "99A WH 1.5"), (400.0, 400.0, "CR99")],
+            },
+        }],
+        output_wires=[],
+        output_components=[],
+        output_sheet_names=[],
+        findings=[],
+        overall_score=85,
+    )
+    row = seg["line_by_line_validation"][0]
+    assert row["from_node"] == "unknown"
+    assert row["to_node"] == "unknown"
+    assert row["is_traced"] is False
+
+
+def test_jpg_only_output_option_a_ai_read_and_option_b_not_verified(png_bytes):
+    import io, zipfile
+    from fastapi.testclient import TestClient
+    from spanqc_core.api import create_app
+    from conftest import FakeClient, reply, wire
+
+    zb = io.BytesIO()
+    with zipfile.ZipFile(zb, "w") as zf:
+        zf.writestr("2-5.png", png_bytes)
+
+    s25 = (Path(__file__).resolve().parent / "fixtures" / "2-5.svg").read_bytes()
+
+    # Option B fallback (no API key): must set not_verified=True, LMS-13, score=0, REVIEW
+    app_no_key = create_app(lambda: None)
+    r_b = TestClient(app_no_key).post(
+        "/api/v1/analyze",
+        files={
+            "file": ("2-5.svg", s25, "image/svg+xml"),
+            "output_file": ("OUTPUT_IMAGES.zip", zb.getvalue(), "application/zip"),
+        },
+    )
+    assert r_b.status_code == 200
+    jb = r_b.json()
+    assert jb["not_verified"] is True
+    assert jb["quality_score"] == 0
+    assert jb["overall_outcome"] == "REVIEW"
+    assert any(f["rule_id"] == "LMS-13" for f in jb["rule_findings"])
+
+    # Option A (vision client set): AI reads the raster output sheet and tags AI-read wires
+    # FakeClient gets 2 calls here: 1 for input sheet 2-5.svg, 1 for output raster 2-5.png
+    app_ai = create_app(lambda: FakeClient([
+        reply([wire(no="122A", col="WH", size=1.5, ev="122A WH 1.5")]),
+        reply([wire(no="122A", col="WH", size=1.5, ev="122A WH 1.5")]),
+    ]))
+    r_a = TestClient(app_ai).post(
+        "/api/v1/analyze",
+        files={
+            "file": ("2-5.svg", s25, "image/svg+xml"),
+            "output_file": ("OUTPUT_IMAGES.zip", zb.getvalue(), "application/zip"),
+        },
+    )
+    assert r_a.status_code == 200
+    ja = r_a.json()
+    assert ja["not_verified"] is False
+    assert "2-5.png" in (ja["svg_jpg_pairing"].get("ai_read_jpgs") or [])
 

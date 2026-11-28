@@ -157,23 +157,70 @@ def derive_module_title(
     return f"Module {mod_num}: {label}"
 
 
-def extract_module_and_sheet_code(text: str, fallback_name: str = "") -> Tuple[str, str]:
-    """Identify the primary module number (e.g. '4') and sheet code (e.g. '4-4-1') from page text."""
-    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
-    head_sample = "\n".join(lines[:15]) + " " + (fallback_name or "")
-    if re.search(r"\bFB1\b", head_sample, re.I):
-        m_fb = re.search(r"\b(1\s*FB1-\d+|FB1-\d+)\b", head_sample, re.I)
+def _parse_code_tokens(raw_text: str, allow_single_int: bool = False) -> Optional[Tuple[str, str]]:
+    if not raw_text:
+        return None
+    if re.search(r"\bFB1\b", raw_text, re.I):
+        m_fb = re.search(r"\b(1\s*FB1-\d+|FB1-\d+)\b", raw_text, re.I)
         return "1", (m_fb.group(1).upper() if m_fb else "1 FB1")
-    m = _SHEET_CODE_RE.search(head_sample)
+    m = _SHEET_CODE_RE.search(raw_text)
     if m:
         code = m.group(1).strip()
         mod_num = code.split("-", 1)[0].split()[0]
         return mod_num, code
-    # Fallback integer sheet (e.g., 5.svg, 7.svg)
-    m_single = re.match(r"^(?:Page\s+)?(\d{1,2})\b", (fallback_name or "").strip(), re.I)
-    if m_single:
-        n = m_single.group(1)
-        return n, n
+    if allow_single_int:
+        m_single = re.match(r"^(?:Page\s+)?(\d{1,2})\b", raw_text.strip(), re.I)
+        if m_single:
+            n = m_single.group(1)
+            return n, n
+    return None
+
+
+def extract_title_block_text(geometry: Optional[Dict[str, Any]]) -> str:
+    """Extract text items located in the standard bottom-right CAD title block region."""
+    if not geometry:
+        return ""
+    text_items = geometry.get("text_items") or []
+    if not text_items:
+        return ""
+    w = float(geometry.get("width") or 0.0)
+    h = float(geometry.get("height") or 0.0)
+    if w <= 0 or h <= 0:
+        xs = [float(it[0]) for it in text_items] + [float(pt[0]) for seg in (geometry.get("segments") or []) for pt in seg]
+        ys = [float(it[1]) for it in text_items] + [float(pt[1]) for seg in (geometry.get("segments") or []) for pt in seg]
+        w = max(xs, default=0.0)
+        h = max(ys, default=0.0)
+    if w <= 0 or h <= 0:
+        return ""
+    tb_texts = [str(it[2]) for it in text_items if float(it[0]) >= 0.55 * w and float(it[1]) >= 0.60 * h]
+    return "\n".join(tb_texts)
+
+
+def extract_module_and_sheet_code(
+    text: str,
+    fallback_name: str = "",
+    geometry: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """Identify primary module number and sheet code: bottom-right title block first, then page lines, then filename."""
+    # 1. Bottom-right title block region (preferred authoritative source)
+    tb_text = extract_title_block_text(geometry)
+    if tb_text:
+        hit = _parse_code_tokens(tb_text, allow_single_int=False)
+        if hit:
+            return hit
+
+    # 2. Explicit page header / drawing text lines
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    head_text = "\n".join(lines[:20])
+    hit = _parse_code_tokens(head_text, allow_single_int=False)
+    if hit:
+        return hit
+
+    # 3. Filename fallback
+    hit_fn = _parse_code_tokens(fallback_name or "", allow_single_int=True)
+    if hit_fn:
+        return hit_fn
+
     return "0", fallback_name or "Sheet 1"
 
 
@@ -235,23 +282,27 @@ def run_hierarchical_segmentation_and_tracing(
         text_raw = str(page.get("text_raw") or "")
         lines = [l.strip() for l in text_raw.splitlines() if l.strip()]
 
-        mod_num, sheet_code = extract_module_and_sheet_code(text_raw, pname)
+        geom = page.get("geometry") or {}
+        mod_num, sheet_code = extract_module_and_sheet_code(text_raw, pname, geometry=geom)
         func_seg = classify_sheet_segment(sheet_code, text_raw)
         page_comps = detect_components_from_text_lines(lines, sheet_name=f"Page {pnum} ({sheet_code})")
         mod_title = derive_module_title(mod_num, sheet_code, func_seg, [pc.designator for pc in page_comps])
 
         # Identify matched output sheets by module/sheet code
-        matched_out = [
-            s for s in (output_sheet_names or [])
-            if sheet_code.lower() in s.lower() or f"{mod_num}-" in s.lower() or (mod_num == "1" and "fb1" in s.lower())
-        ]
+        # Exact match on the parsed (module, sheet) identity -- never substring/prefix
+        # ("2-" used to match "12-1.jpg", and module "1" matched "12-1").
+        def _ident(code: str) -> str:
+            return re.sub(r"[\s_]+", "", code or "").upper()
+        matched_out = []
+        for s_name in (output_sheet_names or []):
+            o_mod_k, o_code_k = extract_module_and_sheet_code("", s_name)
+            if o_mod_k == mod_num and _ident(o_code_k) == _ident(sheet_code):
+                matched_out.append(s_name)
 
         # Track components on this page for cross-sheet tracing
         for pc in page_comps:
             comp_locations.setdefault(pc.designator.upper(), []).append(f"M{mod_num}/P{pnum} ({sheet_code})")
 
-        # Build spatial geometry tracer from PDF vector drawings & positioned text lines when available
-        geom = page.get("geometry") or {}
         geom_segs = geom.get("segments") or []
         geom_texts = geom.get("text_items") or []
 
@@ -297,73 +348,55 @@ def run_hierarchical_segmentation_and_tracing(
             t = max(0.0, min(1.0, (wx * vx + wy * vy) / lsq))
             return (px - (a[0] + t * vx)) ** 2 + (py - (a[1] + t * vy)) ** 2
 
-        def _trace_geom_endpoints(line_txt: str) -> Optional[Tuple[str, str]]:
-            if not geom_node_coords:
-                return None
-            # Find positioned text coordinates for this wire label
-            match_pt = next(((float(gx), float(gy)) for gx, gy, gt in geom_texts if gt == line_txt or line_txt in gt), None)
-            if match_pt is None:
-                return None
-            wx, wy = match_pt
-            if geom_segs:
-                best_i = min(range(len(geom_segs)), key=lambda i: _seg_dist_sq(wx, wy, geom_segs[i][0], geom_segs[i][1]))
-                if _seg_dist_sq(wx, wy, geom_segs[best_i][0], geom_segs[best_i][1]) <= 1800.0:
-                    pts = geom_net_points.get(_gfind(best_i), [])
-                    if pts:
-                        nd = []
-                        for nx, ny, nt in geom_node_coords:
-                            d2 = min((nx - px) ** 2 + (ny - py) ** 2 for px, py in pts)
-                            if d2 <= 3600.0:
-                                nd.append((d2, nt))
-                        nd.sort(key=lambda item: item[0])
-                        uniq: List[str] = []
-                        for _, nt in nd:
-                            if nt not in uniq:
-                                uniq.append(nt)
-                        if len(uniq) >= 2:
-                            return uniq[0], uniq[1]
-                        if len(uniq) == 1:
-                            return uniq[0], f"{func_seg.value} Node"
-            # Spatial 2D Euclidean proximity fallback using real PDF coordinates (not flat line order)
-            near = sorted(geom_node_coords, key=lambda item: (item[0] - wx) ** 2 + (item[1] - wy) ** 2)
-            uniq_near: List[str] = []
-            for _, _, nt in near:
-                if nt not in uniq_near:
-                    uniq_near.append(nt)
-                if len(uniq_near) >= 2:
-                    break
-            if len(uniq_near) >= 2:
-                return uniq_near[0], uniq_near[1]
-            if len(uniq_near) == 1:
-                return uniq_near[0], f"{func_seg.value} Node"
-            return None
+        used_geom_text_indices: set[int] = set()
 
-        # Text-line fallback anchors only when positioned PDF geometry is unavailable
-        last_source_comp = mod_title.split(":")[0]
-        next_dest_comp = f"{func_seg.value} Node"
-        comp_indices: List[Tuple[int, str]] = []
-        for idx_l, l in enumerate(lines):
-            for tok in re.split(r"[\s,;]+", l):
-                tok_c = tok.strip()
-                if classify_designator(tok_c):
-                    comp_indices.append((idx_l, tok_c))
-                    break
+        def _trace_geom_endpoints(line_txt: str, wire_no_tok: Optional[str]) -> Tuple[str, str, bool]:
+            """Trace PDF wire endpoints strictly via connected drawing geometry; return 'unknown' if untraceable."""
+            if not geom_node_coords or not geom_segs:
+                return "unknown", "unknown", False
 
-        def _nearest_endpoints(line_idx: int, line_txt: str) -> Tuple[str, str]:
-            traced = _trace_geom_endpoints(line_txt)
-            if traced is not None:
-                return traced
-            src = last_source_comp
-            dst = next_dest_comp
-            before = [c for idx_c, c in comp_indices if idx_c <= line_idx]
-            after = [c for idx_c, c in comp_indices if idx_c > line_idx]
-            if before:
-                src = before[-1]
-            if after:
-                dst = after[0]
-            elif len(before) >= 2:
-                src, dst = before[-2], before[-1]
-            return src, dst
+            candidate_idx = None
+            for idx_g, (gx, gy, gt) in enumerate(geom_texts):
+                if idx_g in used_geom_text_indices:
+                    continue
+                if gt == line_txt or line_txt in gt:
+                    candidate_idx = idx_g
+                    break
+            if candidate_idx is None and wire_no_tok:
+                for idx_g, (gx, gy, gt) in enumerate(geom_texts):
+                    if idx_g in used_geom_text_indices:
+                        continue
+                    if re.search(rf"\b{re.escape(wire_no_tok)}\b", gt):
+                        candidate_idx = idx_g
+                        break
+            if candidate_idx is None:
+                return "unknown", "unknown", False
+
+            used_geom_text_indices.add(candidate_idx)
+            wx, wy = float(geom_texts[candidate_idx][0]), float(geom_texts[candidate_idx][1])
+            best_i = min(range(len(geom_segs)), key=lambda i: _seg_dist_sq(wx, wy, geom_segs[i][0], geom_segs[i][1]))
+            if _seg_dist_sq(wx, wy, geom_segs[best_i][0], geom_segs[best_i][1]) > 1800.0:
+                return "unknown", "unknown", False
+
+            pts = geom_net_points.get(_gfind(best_i), [])
+            if not pts:
+                return "unknown", "unknown", False
+
+            nd = []
+            for nx, ny, nt in geom_node_coords:
+                d2 = min((nx - px) ** 2 + (ny - py) ** 2 for px, py in pts)
+                if d2 <= 3600.0:
+                    nd.append((d2, nt))
+            nd.sort(key=lambda item: item[0])
+            uniq: List[str] = []
+            for _, nt in nd:
+                if nt not in uniq:
+                    uniq.append(nt)
+            if len(uniq) >= 2:
+                return uniq[0], uniq[1], True
+            if len(uniq) == 1:
+                return uniq[0], "unknown", False
+            return "unknown", "unknown", False
 
         page_wire_count = 0
         seen_page_wire_keys: set = set()
@@ -371,8 +404,8 @@ def run_hierarchical_segmentation_and_tracing(
             lab = WireLabel.parse(l) or WireLabel.parse_oem_compact(l)
             if not lab:
                 continue
-            src_node, dst_node = _nearest_endpoints(idx_l, l)
-            w_key = (lab.wire_no or "", lab.colour, lab.size or "", src_node, dst_node)
+            src_node, dst_node, is_traced = _trace_geom_endpoints(l, lab.wire_no)
+            w_key = (lab.wire_no or "", lab.colour, lab.size or "", src_node, dst_node, idx_l if not is_traced else 0)
             if w_key in seen_page_wire_keys:
                 continue
             seen_page_wire_keys.add(w_key)
@@ -390,10 +423,11 @@ def run_hierarchical_segmentation_and_tracing(
                 "has_explicit_wire_no": bool(lab.wire_no),
                 "colour": lab.colour,
                 "size_mm2": lab.size,
-                "from_node": f"{sheet_code}: {src_node}",
-                "to_node": f"{sheet_code}: {dst_node}",
+                "from_node": f"{sheet_code}: {src_node}" if src_node != "unknown" else "unknown",
+                "to_node": f"{sheet_code}: {dst_node}" if dst_node != "unknown" else "unknown",
                 "src_raw": src_node,
                 "dst_raw": dst_node,
+                "is_traced": is_traced,
                 "evidence": l,
             })
 
@@ -428,7 +462,12 @@ def run_hierarchical_segmentation_and_tracing(
             "component_count": len(page_comps),
             "wire_count": page_wire_count,
             "matched_output_sheets": matched_out[:5],
-            "status": "VALIDATED" if matched_out or not output_sheet_names else "OUTPUT_SHEET_UNMATCHED",
+            "status": (
+                "NO_OUTPUT_UPLOADED" if not output_sheet_names
+                else "OUTPUT_SHEET_UNMATCHED" if not matched_out
+                else "IMAGE_ONLY_NOT_VERIFIED" if not output_wires
+                else "COMPARED"
+            ),
         })
 
         # Record Functional Zone Segmentation
@@ -538,8 +577,8 @@ def run_hierarchical_segmentation_and_tracing(
                 "has_explicit_wire_no": bool(ow.get("wire_no")),
                 "colour": ow.get("colour") or "",
                 "size_mm2": ow.get("size_mm2") or ow.get("size") or "",
-                "from_node": f"{sheet_code}: {ow.get('source_comp') or ow.get('source') or 'SOURCE'}",
-                "to_node": f"{sheet_code}: {ow.get('dest_comp') or ow.get('destination') or 'PIN'}",
+                "from_node": f"{sheet_code}: {ow.get('source_comp') or ow.get('source') or 'unknown'}",
+                "to_node": f"{sheet_code}: {ow.get('dest_comp') or ow.get('destination') or 'unknown'}",
                 "src_raw": str(ow.get("source_comp") or ow.get("source") or ""),
                 "dst_raw": str(ow.get("dest_comp") or ow.get('destination') or ""),
                 "evidence": ow.get("evidence_text") or ow.get("evidence") or "",
@@ -552,6 +591,7 @@ def run_hierarchical_segmentation_and_tracing(
     unverified_count = 0
     cross_sheet_paths: List[Dict[str, Any]] = []
     seen_cross: set = set()
+    seen_cross_nodes: set = set()
 
     for rec in raw_page_records[:250]:
         wn = norm_wire_no(rec["wire_no"]) if rec["has_explicit_wire_no"] else None
@@ -561,10 +601,13 @@ def run_hierarchical_segmentation_and_tracing(
         # Check cross-sheet component / node continuity
         cross_path = None
         for node_tok in (rec["src_raw"].upper(), rec["dst_raw"].upper()):
+            if not node_tok or node_tok == "UNKNOWN":
+                continue
             locs = sorted(set(comp_locations.get(node_tok, [])))
             if len(locs) >= 2:
                 cross_path = f"{node_tok}: {' <-> '.join(locs[:4])}"
-                if cross_path not in seen_cross:
+                if node_tok not in seen_cross_nodes:
+                    seen_cross_nodes.add(node_tok)
                     seen_cross.add(cross_path)
                     cross_sheet_paths.append({
                         "node": node_tok,
@@ -619,6 +662,12 @@ def run_hierarchical_segmentation_and_tracing(
             fix_hint = "None required — validated conforming."
             confirmed_fine_count += 1
             module_map[rec["module_number"]]["confirmed_fine"] += 1
+        elif has_output and not output_wires:
+            v_status = "UNVERIFIED_OUTPUT_NOT_READABLE"
+            verdict = (f"NOT VERIFIED: output for {rec['sheet_code']} is image-only (no readable wire data); "
+                       f"this input line was not compared.")
+            fix_hint = "Provide the SVG for this sheet (or enable AI vision for JPG outputs)."
+            unverified_count += 1
         elif has_output:
             v_status = "UNVERIFIED_INPUT_ONLY"
             verdict = f"NOT MATCHED IN OUTPUT SCOPE: Line extracted on {rec['sheet_code']}; verify corresponding sheet exists in uploaded Output."
@@ -641,6 +690,7 @@ def run_hierarchical_segmentation_and_tracing(
             "size_mm2": sz,
             "from_node": rec["from_node"],
             "to_node": rec["to_node"],
+            "is_traced": rec.get("is_traced", rec["from_node"] != "unknown" and rec["to_node"] != "unknown"),
             "cross_sheet_path": cross_path,
             "validation_status": v_status,
             "verdict": verdict,
@@ -681,6 +731,20 @@ def run_hierarchical_segmentation_and_tracing(
             "remediation": f.get("remediation_required") or "Align Output sheet with Input OEM specification.",
             "evidence": str(f.get("evidence_text") or ftitle),
         })
+
+    # Also include multi-sheet component designators present on >=2 sheets/pages
+    for node_tok, raw_locs in comp_locations.items():
+        if node_tok in seen_cross_nodes:
+            continue
+        locs = sorted(set(raw_locs))
+        if len(locs) >= 2:
+            seen_cross_nodes.add(node_tok)
+            cross_sheet_paths.append({
+                "node": node_tok,
+                "path": " -> ".join(locs[:5]),
+                "sheet_count": len(locs),
+                "status": "CROSS_SHEET_CONTINUOUS",
+            })
 
     # Re-index line numbers sequentially
     for i_ln, ln in enumerate(all_traced_lines, 1):
@@ -723,6 +787,7 @@ def run_hierarchical_segmentation_and_tracing(
     ]
 
     total_traced = len(all_traced_lines)
+    has_unreadable_output = bool(output_sheet_names and not output_wires)
     validation_summary = {
         "total_modules": len(module_segments),
         "total_pages_segmented": len(page_segments),
@@ -732,14 +797,19 @@ def run_hierarchical_segmentation_and_tracing(
         "wrong_count": wrong_count,
         "unverified_count": unverified_count,
         "cross_sheet_paths_count": len(cross_sheet_paths),
-        "overall_score": overall_score,
+        "overall_score": 0 if has_unreadable_output else overall_score,
+        "not_verified": has_unreadable_output,
         "verdict_banner": (
-            f"ALL CLEAR ({confirmed_fine_count}/{total_traced} wiring lines confirmed FINE)"
-            if has_output and wrong_count == 0 and len(findings or []) == 0 and confirmed_fine_count > 0
+            "OUTPUT IMAGE-ONLY — NOT VERIFIED (no readable wire data in output; add SVGs or enable AI vision)"
+            if has_unreadable_output
             else (
-                "INPUT EXTRACTED ONLY — Upload Output SVG/JPG package to validate"
-                if not has_output and wrong_count == 0 and len(findings or []) == 0
-                else f"{max(wrong_count, len(findings or []))} ISSUES DETECTED across {len(module_segments)} modules ({confirmed_fine_count} lines confirmed FINE)"
+                f"ALL CLEAR ({confirmed_fine_count}/{total_traced} wiring lines confirmed FINE)"
+                if has_output and wrong_count == 0 and len(findings or []) == 0 and confirmed_fine_count > 0
+                else (
+                    "INPUT EXTRACTED ONLY — Upload Output SVG/JPG package to validate"
+                    if not has_output and wrong_count == 0 and len(findings or []) == 0
+                    else f"{max(wrong_count, len(findings or []))} ISSUES DETECTED across {len(module_segments)} modules ({confirmed_fine_count} lines confirmed FINE)"
+                )
             )
         ),
     }
