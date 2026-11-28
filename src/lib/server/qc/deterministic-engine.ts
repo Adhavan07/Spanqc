@@ -172,7 +172,7 @@ function verifyEvidenceSupportsWire(wire: WireItem): {
 }
 
 /**
- * Extracts wire labels with 100% Precision Gate:
+ * Extracts wire labels under deterministic rule verification:
  * Matches automotive (N93xx, Wxx), industrial (122A, 42), and dual-rail identifiers.
  */
 function extractWireLabels(lines: string[]): {
@@ -1216,7 +1216,7 @@ export async function executeDeterministicAnalysis(
       severity: "MEDIUM",
       outcome: "REVIEW",
       title: "Malformed or Non-Standard Wire Colour Code",
-      reason: `Label "${anom}" contains a non-standard or missing delimiter in colour designation. Routed to human signoff under 100% Precision Gate.`,
+      reason: `Label "${anom}" contains a non-standard or missing delimiter in colour designation. Routed to human sign-off by deterministic rules.`,
       detected_value: anom,
       expected_value: "Standard 2-letter or Slash-Delimited Dual Colour (e.g., BK/WH)",
       evidence_text: anom,
@@ -1375,6 +1375,7 @@ export async function executeDeterministicAnalysis(
   }
 
   // 5. Determine overall outcome (Fail-Closed: unverified inputs never PASS)
+  const isNotVerified = isComparisonMode && redrawnWires.length === 0;
   let overallOutcome: QCOverallOutcome = "PASS";
   if (
     findings.some(
@@ -1382,10 +1383,11 @@ export async function executeDeterministicAnalysis(
     )
   ) {
     overallOutcome = "FAIL";
+  } else if (isNotVerified) {
+    overallOutcome = "NOT_VERIFIED";
   } else if (
     !isComparisonMode ||
     oemWires.length === 0 ||
-    redrawnWires.length === 0 ||
     findings.some((f) => f.outcome === "REVIEW" || f.human_review_required)
   ) {
     overallOutcome = "REVIEW";
@@ -1410,6 +1412,7 @@ export async function executeDeterministicAnalysis(
     created_at: new Date().toISOString(),
     model_used: "SPANQC Comparative Viability Engine v2.5",
     overall_outcome: overallOutcome,
+    not_verified: isNotVerified,
     specification_is_complete: Boolean(job.specificationIsComplete),
     extraction_is_verified: true,
     scope_description:
@@ -1427,11 +1430,10 @@ export async function executeDeterministicAnalysis(
     failed_page_numbers: [],
     is_experimental: false,
     disclaimer:
-      "Machine evaluation only. 100% Precision Gate Active: zero false positives enforced via character-for-character evidence grounding. Human reviewer sign-off required.",
-    precision_score: 1.0,
-    precision_mode: "STRICT_100_PERCENT",
-    precision_guarantee: "100.0% Verified Precision (Zero False-Positive Evidence Lock)",
-    zero_false_positive_enforced: true,
+      "Machine evaluation only. Deterministic rules check transcribed wire data; human reviewer sign-off is required.",
+    precision_mode: "DETERMINISTIC_RULES",
+    precision_guarantee: "Deterministic Rule Verification (Human Sign-Off Required)",
+    zero_false_positive_enforced: false,
     verified_evidence_count: verifiedCount,
     comparison_mode: isComparisonMode,
     oem_master_document: job.documentName,

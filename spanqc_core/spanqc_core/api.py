@@ -456,8 +456,18 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
         for n_pg, pg_obj in enumerate(pages, start=1):
             geom_obj = getattr(pg_obj, "geometry", None)
             tb_txt = extract_title_block_text(geom_obj)
-            tb_hit = _parse_code_tokens(tb_txt, allow_single_int=False) if tb_txt else None
-            fn_hit = _parse_code_tokens(getattr(pg_obj, "name", "") or (file.filename or ""), allow_single_int=False)
+            tb_hit = None
+            if tb_txt:
+                for tb_line in tb_txt.splitlines():
+                    tb_hit = _parse_code_tokens(tb_line, allow_single_int=False)
+                    if tb_hit:
+                        break
+                if not tb_hit:
+                    tb_hit = _parse_code_tokens(tb_txt, allow_single_int=False)
+            fn_hit = (
+                _parse_code_tokens(getattr(pg_obj, "name", "") or "", allow_single_int=False)
+                or _parse_code_tokens(file.filename or "", allow_single_int=False)
+            )
             if tb_hit and fn_hit and (tb_hit[0] != fn_hit[0] or tb_hit[1].upper() != fn_hit[1].upper()):
                 extra_findings.append(_finding(
                     "LMS-14", "Title Block / Filename Mismatch", REVIEW,
@@ -520,8 +530,11 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
         # Enrich all findings with full 5-part root-cause, node-ref, future-problem & remediation diagnostics
         findings = [enrich_finding_diagnostics(f, sheet_name=output_filename or (file.filename or "Sheet")) for f in findings]
 
+        is_not_verified = bool(comparison_mode and not (pkg_result or {}).get("human_wires"))
         if any(f["outcome"] == FAIL for f in findings):
             overall = FAIL
+        elif is_not_verified:
+            overall = "NOT_VERIFIED"
         elif findings or not specification_is_complete or (len(failed) > 0):
             overall = REVIEW
 

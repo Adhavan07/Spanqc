@@ -198,6 +198,7 @@ export interface QCRun {
   current_stage?: string;
   progress_percent?: number;
   overall_result: "PASS" | "FAIL" | "REVIEW" | "NOT_VERIFIED" | "PENDING";
+  not_verified?: boolean;
   quality_score: number; // 0 - 100
   total_rules_evaluated: number;
   total_discrepancies: number;

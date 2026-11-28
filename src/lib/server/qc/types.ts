@@ -1,6 +1,6 @@
 export type QCJobStatus = "QUEUED" | "PROCESSING" | "COMPLETED" | "REVIEW_REQUIRED" | "FAILED";
 
-export type QCOverallOutcome = "PASS" | "FAIL" | "REVIEW";
+export type QCOverallOutcome = "PASS" | "FAIL" | "REVIEW" | "NOT_VERIFIED";
 
 export interface EvidenceCoordinates {
   ymin: number;
@@ -85,6 +85,7 @@ export interface QCReport {
   precision_mode?: string;
   precision_guarantee?: string;
   zero_false_positive_enforced?: boolean;
+  not_verified?: boolean;
   verified_evidence_count?: number;
   comparison_mode?: boolean;
   oem_master_document?: string;
@@ -215,6 +216,7 @@ export interface QCJobStatusResponse {
   precision_mode?: string;
   precision_guarantee?: string;
   zero_false_positive_enforced?: boolean;
+  not_verified?: boolean;
   verified_evidence_count?: number;
 }
 

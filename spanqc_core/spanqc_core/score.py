@@ -162,7 +162,7 @@ def calculate_compliance_score(
     is_output_unverified = any(f.get("rule_id") == "LMS-13" for f in findings)
 
     if is_output_unverified and not has_critical:
-        final_outcome = "REVIEW"
+        final_outcome = "NOT_VERIFIED"
         quality_score = 0
         summary = "NOT VERIFIED: Output package contains no machine-readable wire data; comparison could not be verified."
     elif has_critical:

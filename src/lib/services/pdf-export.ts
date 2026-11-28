@@ -90,16 +90,35 @@ export function buildPdfReportBytes(report: QCRun): Uint8Array {
 
   // Outcome Banner
   const outcome = report.overall_result || "REVIEW";
+  const isNotVerified =
+    outcome === "NOT_VERIFIED" ||
+    report.not_verified === true ||
+    (report.findings || []).some((f) => f.code === "LMS-13");
+  const displayOutcome = isNotVerified ? "NOT VERIFIED" : outcome;
   const outcomeColor: [number, number, number] =
-    outcome === "PASS" ? [0.05, 0.52, 0.25] : outcome === "FAIL" ? [0.75, 0.1, 0.12] : [0.72, 0.45, 0.02];
+    isNotVerified ? [0.75, 0.38, 0.02] : outcome === "PASS" ? [0.05, 0.52, 0.25] : outcome === "FAIL" ? [0.75, 0.1, 0.12] : [0.72, 0.45, 0.02];
   addText(
-    `OVERALL MACHINE RESULT: ${outcome}    |    QUALITY SCORE: ${report.quality_score ?? 0} / 100`,
+    `OVERALL MACHINE RESULT: ${displayOutcome}    |    QUALITY SCORE: ${report.quality_score ?? 0} / 100`,
     MARGIN_L,
     "F2",
     11,
     ...outcomeColor
   );
-  y -= 18;
+  y -= 16;
+  if (isNotVerified) {
+    addText(
+      "VERIFICATION HEADLINE: NOT VERIFIED - Output has no machine-readable wire data. Upload SVGs or enable AI vision before sign-off.",
+      MARGIN_L,
+      "F2",
+      8.5,
+      0.75,
+      0.28,
+      0.02
+    );
+    y -= 14;
+  } else {
+    y -= 2;
+  }
 
   // Metadata summary
   const metaRows: Array<[string, string]> = [
@@ -263,3 +282,4 @@ export function buildPdfReportBytes(report: QCRun): Uint8Array {
   }
   return out;
 }
+

@@ -136,14 +136,19 @@ export async function triggerExcelExport(report: QCRun, extraObservations?: any[
 
 function fallbackCsvExport(report: QCRun): void {
   const findings = report.findings || [];
+  const isNotVerified =
+    report.overall_result === "NOT_VERIFIED" ||
+    report.not_verified === true ||
+    findings.some((f) => f.code === "LMS-13");
   const rows: string[][] = [
     ["SPANQC ENGINEERING QC INSPECTION REPORT (CSV EXCEL COMPATIBLE)"],
+    ...(isNotVerified ? [["Verification Headline", "NOT VERIFIED — Output has no machine-readable wire data"]] : []),
     ["Document Name", report.document?.filename || "Schematic"],
     ["Project", report.project?.name || "Wiring Program"],
     ["Applicable Standard", report.standard],
     ["SHA-256 Hash", report.document?.sha256_hash || "N/A"],
     ["Quality Score", `${report.quality_score} / 100`],
-    ["Overall Result", report.overall_result],
+    ["Overall Result", isNotVerified ? "NOT VERIFIED" : report.overall_result],
     ["Inspection Date", new Date(report.started_at).toLocaleString()],
     [],
     [

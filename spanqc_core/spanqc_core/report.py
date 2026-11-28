@@ -42,7 +42,7 @@ _SEV_FILL = {
     "PASS": "C6EFCE",
 }
 
-_OUT = {"PASS": "C6EFCE", "REVIEW": "FFEB9C", "FAIL": "FFC7CE"}
+_OUT = {"PASS": "C6EFCE", "REVIEW": "FFEB9C", "NOT_VERIFIED": "FCE4D6", "FAIL": "FFC7CE"}
 
 _BORDER_THIN = Border(
     left=Side(style='thin', color='D9D9D9'),
@@ -109,6 +109,13 @@ def build_report(
         classes[cls] += 1
         rows.append((o, cls))
 
+    is_not_verified = (
+        overall == "NOT_VERIFIED"
+        or any(f.get("rule_id") == "LMS-13" for f in findings)
+        or bool((segmentation_pipeline or {}).get("validation_summary", {}).get("not_verified"))
+    )
+    display_overall = "NOT VERIFIED" if is_not_verified else overall
+
     meta_items = [
         ("Document", document),
         ("SHA-256", sha256),
@@ -116,7 +123,11 @@ def build_report(
         ("Discipline", discipline_name),
         ("Applicable Standard", applicable_standard),
         ("Quality Score", f"{scorecard.quality_score} / 100"),
-        ("Overall (machine)", overall),
+        ("Overall (machine)", display_overall),
+        *(
+            [("Verification Headline", "NOT VERIFIED — Output package contains no readable wire data; comparison could not be verified.")]
+            if is_not_verified else []
+        ),
         ("Generated (UTC)", datetime.now(timezone.utc).isoformat(timespec="seconds")),
         ("Prompt version", prompt_version),
         ("Model", model),
@@ -133,8 +144,12 @@ def build_report(
         r[0].font = Font(bold=True)
     # Highlight Overall status cell
     for r_idx in range(1, ws.max_row + 1):
-        if ws.cell(row=r_idx, column=1).value == "Overall (machine)":
-            ws.cell(row=r_idx, column=2).fill = PatternFill("solid", fgColor=_OUT.get(overall, "FFFFFF"))
+        label_val = ws.cell(row=r_idx, column=1).value
+        if label_val == "Overall (machine)":
+            ws.cell(row=r_idx, column=2).fill = PatternFill("solid", fgColor=_OUT.get("NOT_VERIFIED" if is_not_verified else overall, "FFFFFF"))
+            ws.cell(row=r_idx, column=2).font = Font(bold=True)
+        elif label_val == "Verification Headline":
+            ws.cell(row=r_idx, column=2).fill = PatternFill("solid", fgColor=_OUT["NOT_VERIFIED"])
             ws.cell(row=r_idx, column=2).font = Font(bold=True)
     _autosize(ws)
 
@@ -289,13 +304,16 @@ def export_csv_report(
 
     inspection_dt = datetime.now(timezone.utc).strftime("%m/%d/%Y %I:%M:%S %p")
 
+    is_not_verified = overall_outcome == "NOT_VERIFIED" or any(f.get("rule_id") == "LMS-13" for f in findings)
     writer.writerow(["SPANQC ENGINEERING QC INSPECTION REPORT (CSV EXCEL COMPATIBLE)"])
+    if is_not_verified:
+        writer.writerow(["Verification Headline", "NOT VERIFIED — Output package has no machine-readable wire data"])
     writer.writerow(["Document Name", document])
     writer.writerow(["Project", project_name])
     writer.writerow(["Applicable Standard", applicable_standard])
     writer.writerow(["SHA-256 Hash", "N/A"])
-    writer.writerow(["Quality Score", f"{quality_score} / 100"])
-    writer.writerow(["Overall Result", overall_outcome])
+    writer.writerow(["Quality Score", f"{0 if is_not_verified and not any(f.get('severity') == 'CRITICAL' for f in findings) else quality_score} / 100"])
+    writer.writerow(["Overall Result", "NOT VERIFIED" if is_not_verified else overall_outcome])
     writer.writerow(["Inspection Date", inspection_dt])
     writer.writerow([])
     writer.writerow([

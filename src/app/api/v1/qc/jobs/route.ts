@@ -58,13 +58,15 @@ export async function GET(request: Request) {
       standard: j.standard,
       status: j.status,
       overall_result:
-        j.overallOutcome === "PASS"
-          ? "PASS"
-          : j.overallOutcome === "FAIL"
-            ? "FAIL"
-            : j.overallOutcome === "REVIEW"
-              ? "REVIEW"
-              : "PENDING",
+        j.overallOutcome === "NOT_VERIFIED"
+          ? "NOT_VERIFIED"
+          : j.overallOutcome === "PASS"
+            ? "PASS"
+            : j.overallOutcome === "FAIL"
+              ? "FAIL"
+              : j.overallOutcome === "REVIEW"
+                ? "REVIEW"
+                : "PENDING",
       quality_score: qualityScore,
       total_discrepancies: totalDiscrepancies,
       critical_count: criticalCount,

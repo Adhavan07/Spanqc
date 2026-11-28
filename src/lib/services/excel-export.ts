@@ -696,13 +696,23 @@ export async function exportProfessionalQCWorkbook(
   cellA1.value = r1Title;
   cellA1.font = { name: "Arial", size: 14, bold: true, color: { argb: PALETTE.NAVY_HEADER } };
 
+  const isNotVerified =
+    report.overall_result === "NOT_VERIFIED" ||
+    report.not_verified === true ||
+    (report.findings || []).some((f) => f.code === "LMS-13");
+
   // Context Paragraph (Row 2)
   const r2Context = isCA30
     ? "FB1's 9 sheets referenced this connector as 'CA1a' eleven times, always flagged Yellow because CN-93 was outside every reference PDF supplied at the time. These 3 new sheets ARE that component, and they consistently show the name as CA30 (the same CA30 already used elsewhere for the CN-305/306 PVG-lever connectors — CA30 evidently has multiple connectors). Every pin below was cross-checked directly for continuity and circuit viability."
-    : `Evaluated against standard ${report.standard}. Deterministic rule engine verified pin connections and wire netlist continuity. Overall Machine Result: ${report.overall_result} (Score: ${report.quality_score}/100). All identified terminal discrepancies and pin allocations below are cross-checked against engineering standards with explicit electrical viability assessment.`;
+    : isNotVerified
+      ? `NOT VERIFIED — Output package contains no machine-readable wire data (LMS-13). Input vs output comparison could not be verified. Overall Machine Result: NOT VERIFIED (Score: ${report.quality_score ?? 0}/100). Upload vector SVG sheets or enable AI vision for raster JPGs before signing off.`
+      : `Evaluated against standard ${report.standard}. Deterministic rule engine verified pin connections and wire netlist continuity. Overall Machine Result: ${report.overall_result} (Score: ${report.quality_score}/100). All identified terminal discrepancies and pin allocations below are cross-checked against engineering standards with explicit electrical viability assessment.`;
   const cellA2 = ws1.getCell("A2");
   cellA2.value = r2Context;
-  cellA2.font = { name: "Arial", size: 10, color: { argb: PALETTE.TEXT_DARK } };
+  cellA2.font = { name: "Arial", size: 10, bold: isNotVerified, color: { argb: isNotVerified ? PALETTE.YELLOW_FONT : PALETTE.TEXT_DARK } };
+  if (isNotVerified) {
+    cellA2.fill = { type: "pattern", pattern: "solid", fgColor: { argb: PALETTE.YELLOW_FILL } };
+  }
   cellA2.alignment = { wrapText: true, vertical: "top" };
   ws1.getRow(2).height = 40;
 

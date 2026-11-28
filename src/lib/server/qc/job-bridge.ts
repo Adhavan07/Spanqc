@@ -382,7 +382,7 @@ export function validateAndSanitizeReport(
   }
 
   const outcome = String(obj.overall_outcome);
-  if (!["PASS", "FAIL", "REVIEW"].includes(outcome)) {
+  if (!["PASS", "FAIL", "REVIEW", "NOT_VERIFIED"].includes(outcome)) {
     throw new Error(`Invalid overall_outcome: ${outcome}`);
   }
 
@@ -414,8 +414,12 @@ export function validateAndSanitizeReport(
     finalOutcome = "REVIEW";
   }
 
-  // Enforce defect precedence invariant: FAIL > REVIEW > PASS
+  // Enforce defect precedence invariant: FAIL > NOT_VERIFIED > REVIEW > PASS
   const findings = obj.rule_findings as any[];
+  const isNotVerified =
+    Boolean(obj.not_verified) ||
+    outcome === "NOT_VERIFIED" ||
+    findings.some((f) => f && f.rule_id === "LMS-13");
   const hasFailFinding = findings.some(
     (f) => f && (f.outcome === "FAIL" || f.severity === "CRITICAL")
   );
@@ -426,6 +430,8 @@ export function validateAndSanitizeReport(
   if (hasFailFinding && finalOutcome !== "FAIL") {
     console.warn("[QC_PRECEDENCE_GUARD] Overriding outcome to FAIL due to presence of FAIL rule findings.");
     finalOutcome = "FAIL";
+  } else if (isNotVerified && !hasFailFinding && finalOutcome !== "NOT_VERIFIED") {
+    finalOutcome = "NOT_VERIFIED";
   } else if (hasReviewFinding && finalOutcome === "PASS") {
     console.warn("[QC_PRECEDENCE_GUARD] Overriding outcome to REVIEW due to presence of REVIEW rule findings.");
     finalOutcome = "REVIEW";
@@ -458,10 +464,11 @@ export function validateAndSanitizeReport(
       obj.disclaimer ||
         "EXPERIMENTAL PROOF OF CONCEPT: Results are candidate AI extractions validated by deterministic rules."
     ),
-    precision_score: typeof obj.precision_score === "number" ? obj.precision_score : 1.0,
-    precision_mode: typeof obj.precision_mode === "string" ? obj.precision_mode : "STRICT_100_PERCENT",
-    precision_guarantee: typeof obj.precision_guarantee === "string" ? obj.precision_guarantee : "100.0% Verified Precision (Zero False-Positive Evidence Lock)",
-    zero_false_positive_enforced: obj.zero_false_positive_enforced !== false,
+    precision_score: typeof obj.precision_score === "number" ? obj.precision_score : undefined,
+    precision_mode: typeof obj.precision_mode === "string" ? obj.precision_mode : "DETERMINISTIC_RULES",
+    precision_guarantee: typeof obj.precision_guarantee === "string" ? obj.precision_guarantee : "Deterministic Rule Verification (Human Sign-Off Required)",
+    zero_false_positive_enforced: obj.zero_false_positive_enforced === true,
+    not_verified: isNotVerified,
     verified_evidence_count: typeof obj.verified_evidence_count === "number" ? obj.verified_evidence_count : (Array.isArray(obj.candidate_observations) ? obj.candidate_observations.length : 0),
     comparison_mode: Boolean(obj.comparison_mode),
     oem_master_document: obj.oem_master_document ? String(obj.oem_master_document) : undefined,
@@ -843,7 +850,9 @@ export async function processQCJob(
 
     // 6. Map to durable job status: REVIEW_REQUIRED vs COMPLETED
     const finalJobStatus: QCJobStatus =
-      sanitizedReport.overall_outcome === "REVIEW" ? "REVIEW_REQUIRED" : "COMPLETED";
+      sanitizedReport.overall_outcome === "REVIEW" || sanitizedReport.overall_outcome === "NOT_VERIFIED"
+        ? "REVIEW_REQUIRED"
+        : "COMPLETED";
 
     // 7. Optimistically persist result: ONLY if claimToken still matches!
     const persistResult = await db.qCJob.updateMany({

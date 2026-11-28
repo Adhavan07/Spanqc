@@ -88,8 +88,6 @@ export default function QCReportDetailPage({
     willNotWorkCount?: number;
     documentationErrorCount?: number;
   }>({
-    precisionScore: 100,
-    precisionGuarantee: "100.0% Verified Precision (Zero False-Positive Evidence Lock)",
     verifiedCount: 0,
   });
 
@@ -146,10 +144,10 @@ export default function QCReportDetailPage({
                 : 0);
 
             setReportMeta({
-              precisionScore: (r.precision_score ?? 1.0) * 100,
+              precisionScore: typeof r.precision_score === "number" ? r.precision_score * 100 : undefined,
               precisionGuarantee:
                 r.precision_guarantee ||
-                "100.0% Verified Precision (Zero False-Positive Evidence Lock)",
+                "Deterministic Rule Verification (Human Sign-Off Required)",
               verifiedCount:
                 r.verified_evidence_count ||
                 (Array.isArray(r.candidate_observations)
@@ -201,11 +199,14 @@ export default function QCReportDetailPage({
               overall_result:
                 r.not_verified || (r.rule_findings || []).some((f: any) => f.rule_id === "LMS-13")
                   ? "NOT_VERIFIED"
-                  : r.overall_outcome === "PASS"
-                    ? "PASS"
-                    : r.overall_outcome === "REVIEW"
-                      ? "REVIEW"
-                      : "FAIL",
+                  : r.overall_outcome === "NOT_VERIFIED"
+                    ? "NOT_VERIFIED"
+                    : r.overall_outcome === "PASS"
+                      ? "PASS"
+                      : r.overall_outcome === "REVIEW"
+                        ? "REVIEW"
+                        : "FAIL",
+              not_verified: Boolean(r.not_verified) || r.overall_outcome === "NOT_VERIFIED" || (r.rule_findings || []).some((f: any) => f.rule_id === "LMS-13"),
               quality_score:
                 r.quality_score ??
                 r.segmentation_pipeline?.validation_summary?.overall_score ??

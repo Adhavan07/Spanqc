@@ -100,7 +100,7 @@ export interface QCReport {
   standard: string;
   created_at: string;
   model_used: string;
-  overall_outcome: "PASS" | "FAIL" | "REVIEW";
+  overall_outcome: QCOverallOutcome;
   specification_is_complete: boolean;
   extraction_is_verified: boolean;
   scope_description: string | null;

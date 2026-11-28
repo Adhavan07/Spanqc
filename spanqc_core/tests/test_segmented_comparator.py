@@ -266,7 +266,7 @@ def test_jpg_only_output_option_a_ai_read_and_option_b_not_verified(png_bytes):
 
     s25 = (Path(__file__).resolve().parent / "fixtures" / "2-5.svg").read_bytes()
 
-    # Option B fallback (no API key): must set not_verified=True, LMS-13, score=0, REVIEW
+    # Option B fallback (no API key): must set not_verified=True, LMS-13, score=0, NOT_VERIFIED
     app_no_key = create_app(lambda: None)
     r_b = TestClient(app_no_key).post(
         "/api/v1/analyze",
@@ -279,7 +279,7 @@ def test_jpg_only_output_option_a_ai_read_and_option_b_not_verified(png_bytes):
     jb = r_b.json()
     assert jb["not_verified"] is True
     assert jb["quality_score"] == 0
-    assert jb["overall_outcome"] == "REVIEW"
+    assert jb["overall_outcome"] == "NOT_VERIFIED"
     assert any(f["rule_id"] == "LMS-13" for f in jb["rule_findings"])
 
     # Option A (vision client set): AI reads the raster output sheet and tags AI-read wires
@@ -299,4 +299,73 @@ def test_jpg_only_output_option_a_ai_read_and_option_b_not_verified(png_bytes):
     ja = r_a.json()
     assert ja["not_verified"] is False
     assert "2-5.png" in (ja["svg_jpg_pairing"].get("ai_read_jpgs") or [])
+
+
+def test_narrow_title_block_nearest_corner_and_strict_confirmed_fine(tmp_path):
+    from spanqc_core.segmenter import extract_module_and_sheet_code, run_hierarchical_segmentation_and_tracing
+    from spanqc_core.report import build_report, export_csv_report
+    from spanqc_core.classify import ComponentIndex
+    from openpyxl import load_workbook
+
+    # 1. Cross-ref outside narrow region (580, 620) & cross-ref further from corner (680, 700)
+    # must lose to bottom-right corner item (940, 770) = "2-5"
+    geom = {
+        "width": 1000.0,
+        "height": 800.0,
+        "segments": [],
+        "text_items": [
+            (580.0, 620.0, "2-1"),
+            (680.0, 700.0, "2-3 REF"),
+            (940.0, 770.0, "2-5"),
+        ],
+    }
+    assert extract_module_and_sheet_code("2-1\n2-3", fallback_name="Page 2", geometry=geom) == ("2", "2-5")
+
+    # 2. Strict CONFIRMED_FINE matching: different sheet / colour / size must NEVER be CONFIRMED_FINE
+    seg = run_hierarchical_segmentation_and_tracing(
+        input_pages=[
+            {"page_number": 1, "name": "FB1-1.svg", "text_raw": "1 FB1-1\n122A WH 1.5\n123 RD 2.0\n124 BK 0.75"},
+            {"page_number": 2, "name": "2-5.svg", "text_raw": "2-5\n999 GN 1.5"},
+        ],
+        output_wires=[
+            # 122A is ONLY on 2-5.svg (different sheet from FB1-1!)
+            {"wire_no": "122A", "colour": "WH", "size_mm2": "1.5", "source": "2-5.svg"},
+            # 123 on FB1-1 has wrong colour (BU vs RD)
+            {"wire_no": "123", "colour": "BU", "size_mm2": "2.0", "source": "1 FB1-1.svg"},
+            # 124 on FB1-1 has wrong gauge (1.5 vs 0.75)
+            {"wire_no": "124", "colour": "BK", "size_mm2": "1.5", "source": "1 FB1-1.svg"},
+            # 999 on 2-5 matches sheet + colour + gauge -> only this one is CONFIRMED_FINE
+            {"wire_no": "999", "colour": "GN", "size_mm2": "1.5", "source": "2-5.svg"},
+        ],
+        output_components=[],
+        output_sheet_names=["1 FB1-1.svg", "2-5.svg"],
+        findings=[],
+        overall_score=80,
+    )
+    by_wire = {l["wire_no"]: l["validation_status"] for l in seg["line_by_line_validation"]}
+    assert by_wire["122A"] != "CONFIRMED_FINE"
+    assert by_wire["123"] == "WRONG_CRITICAL"
+    assert by_wire["124"] == "WRONG_REVIEW"
+    assert by_wire["999"] == "CONFIRMED_FINE"
+
+    # 3. Excel & CSV export include explicit NOT VERIFIED headline for LMS-13 / NOT_VERIFIED
+    lms13 = [{"rule_id": "LMS-13", "severity": "MAJOR", "outcome": "REVIEW", "title": "Output Not Machine-Verifiable"}]
+    xlsx_path = tmp_path / "unverified.xlsx"
+    build_report(
+        xlsx_path,
+        overall="NOT_VERIFIED",
+        findings=lms13,
+        observations=[],
+        index=ComponentIndex(),
+        prompt_version="extract_v1",
+        model="none",
+        document="INPUT.pdf",
+        sha256="abc",
+        pages=(1, 1),
+    )
+    wb = load_workbook(xlsx_path)
+    summary_vals = [str(row[0]) + ":" + str(row[1]) for row in wb["Summary"].iter_rows(values_only=True)]
+    assert any("NOT VERIFIED" in v for v in summary_vals)
+    csv_out = export_csv_report(lms13, document="INPUT.pdf", quality_score=0, overall_outcome="NOT_VERIFIED")
+    assert "NOT VERIFIED" in csv_out
 

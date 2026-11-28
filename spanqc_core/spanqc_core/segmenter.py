@@ -177,7 +177,8 @@ def _parse_code_tokens(raw_text: str, allow_single_int: bool = False) -> Optiona
 
 
 def extract_title_block_text(geometry: Optional[Dict[str, Any]]) -> str:
-    """Extract text items located in the standard bottom-right CAD title block region."""
+    """Extract text items in the narrow bottom-right CAD title block (right 35%, bottom 15%),
+    ordered closest-to-corner first so nearby cross-references are not picked first."""
     if not geometry:
         return ""
     text_items = geometry.get("text_items") or []
@@ -192,8 +193,13 @@ def extract_title_block_text(geometry: Optional[Dict[str, Any]]) -> str:
         h = max(ys, default=0.0)
     if w <= 0 or h <= 0:
         return ""
-    tb_texts = [str(it[2]) for it in text_items if float(it[0]) >= 0.55 * w and float(it[1]) >= 0.60 * h]
-    return "\n".join(tb_texts)
+    tb_items = [it for it in text_items if float(it[0]) >= 0.65 * w and float(it[1]) >= 0.85 * h]
+    tb_items.sort(
+        key=lambda it: (
+            (max(0.0, w - float(it[0])) / w) ** 2 + (max(0.0, h - float(it[1])) / h) ** 2
+        )
+    )
+    return "\n".join(str(it[2]) for it in tb_items)
 
 
 def extract_module_and_sheet_code(
@@ -201,10 +207,14 @@ def extract_module_and_sheet_code(
     fallback_name: str = "",
     geometry: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
-    """Identify primary module number and sheet code: bottom-right title block first, then page lines, then filename."""
-    # 1. Bottom-right title block region (preferred authoritative source)
+    """Identify primary module number and sheet code: bottom-right title block (nearest corner) first, then page lines, then filename."""
+    # 1. Bottom-right title block region (preferred authoritative source, nearest-corner item first)
     tb_text = extract_title_block_text(geometry)
     if tb_text:
+        for tb_line in tb_text.splitlines():
+            hit = _parse_code_tokens(tb_line, allow_single_int=False)
+            if hit:
+                return hit
         hit = _parse_code_tokens(tb_text, allow_single_int=False)
         if hit:
             return hit
@@ -416,6 +426,8 @@ def run_hierarchical_segmentation_and_tracing(
                 "line_no": line_seq,
                 "page": pnum,
                 "sheet_code": sheet_code,
+                "sheet_ident": (mod_num, _ident(sheet_code)),
+                "matched_out": list(matched_out),
                 "module_number": mod_num,
                 "module_title": mod_title,
                 "functional_segment": func_seg.value,
@@ -629,16 +641,35 @@ def run_hierarchical_segmentation_and_tracing(
         rev_f = next((f for f in related_findings if f.get("outcome") == "REVIEW"), None)
 
         out_match = None
+        same_sheet_cands = []
         if wn and wn in out_by_wire_no:
-            cands = out_by_wire_no[wn]
-            # Pick candidate whose colour/size best aligns with this input wire occurrence
-            out_match = min(
-                cands,
-                key=lambda hw: (
-                    0 if (norm_colour(hw.get("colour")) or "") == col else 1,
-                    0 if (norm_size(str(hw.get("size_mm2") or hw.get("size") or "")) or "") == sz else 1,
-                ),
-            )
+            rec_ident = rec.get("sheet_ident")
+            matched_sheets_set = set(rec.get("matched_out") or [])
+            for hw in out_by_wire_no[wn]:
+                hw_src = str(hw.get("source") or hw.get("sheet") or "")
+                hw_mod, hw_code = extract_module_and_sheet_code("", hw_src)
+                hw_ident = (hw_mod, re.sub(r"[\s_]+", "", hw_code or "").upper())
+                if hw_src in matched_sheets_set or (rec_ident and hw_ident == rec_ident):
+                    same_sheet_cands.append(hw)
+            for hw in same_sheet_cands:
+                hw_col = norm_colour(hw.get("colour")) or ""
+                hw_sz = norm_size(str(hw.get("size_mm2") or hw.get("size") or "")) or ""
+                if hw_col == col and hw_sz == sz:
+                    out_match = hw
+                    break
+
+        same_sheet_colour_diff = None
+        same_sheet_size_diff = None
+        if not out_match and same_sheet_cands:
+            for hw in same_sheet_cands:
+                hw_col = norm_colour(hw.get("colour")) or ""
+                hw_sz = norm_size(str(hw.get("size_mm2") or hw.get("size") or "")) or ""
+                if hw_col != col:
+                    same_sheet_colour_diff = hw_col
+                    break
+                if hw_sz != sz:
+                    same_sheet_size_diff = hw_sz
+                    break
 
         if crit_f:
             v_status = "WRONG_CRITICAL"
@@ -652,6 +683,21 @@ def run_hierarchical_segmentation_and_tracing(
             v_status = "WRONG_REVIEW"
             verdict = f"ISSUE / REVIEW: {rev_f.get('title')} — {rev_f.get('reason')}"
             fix_hint = rev_f.get("remediation_required") or "Verify drafting/component designation."
+            wrong_count += 1
+            module_map[rec["module_number"]]["wrong_count"] += 1
+            module_map[rec["module_number"]]["score"] = max(55, module_map[rec["module_number"]]["score"] - 7)
+        elif same_sheet_colour_diff is not None:
+            v_status = "WRONG_CRITICAL"
+            verdict = f"WRONG: Colour Mismatch on Wire [{rec['wire_no']}]: Output {same_sheet_colour_diff or '?'} vs OEM {col or '?'}"
+            fix_hint = f"Change output wire [{rec['wire_no']}] colour to match OEM specification ({col})."
+            wrong_count += 1
+            module_map[rec["module_number"]]["wrong_count"] += 1
+            module_map[rec["module_number"]]["critical_count"] = module_map[rec["module_number"]].get("critical_count", 0) + 1
+            module_map[rec["module_number"]]["score"] = max(40, module_map[rec["module_number"]]["score"] - 15)
+        elif same_sheet_size_diff is not None:
+            v_status = "WRONG_REVIEW"
+            verdict = f"ISSUE / REVIEW: Gauge Mismatch on Wire [{rec['wire_no']}]: Output {same_sheet_size_diff or '?'}mm² vs OEM {sz or '?'}mm²"
+            fix_hint = f"Update output wire [{rec['wire_no']}] gauge to match OEM specification ({sz}mm²)."
             wrong_count += 1
             module_map[rec["module_number"]]["wrong_count"] += 1
             module_map[rec["module_number"]]["score"] = max(55, module_map[rec["module_number"]]["score"] - 7)
