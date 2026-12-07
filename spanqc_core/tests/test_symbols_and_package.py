@@ -40,6 +40,9 @@ def test_circuit_symbol_classification_covers_reference_charts():
         assert spec.code == expected_code
         assert spec.category.value == expected_cat
 
+    for bad in ("12:30", "http://example", ">xk:14Üô", "foo:bar", "Â·êÉÊ:8è"):
+        assert classify_designator(bad) is None, f"Falsely classified non-component token: {bad}"
+
 
 def test_detect_components_from_svg_geometry_and_text():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">

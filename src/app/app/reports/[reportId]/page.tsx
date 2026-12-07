@@ -1377,42 +1377,70 @@ export default function QCReportDetailPage({
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#0f172a] overflow-hidden">
-          {componentsDetected.length > 0 ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-900/90 text-slate-400 uppercase font-mono text-[10px] border-b border-slate-800">
-                  <tr>
-                    <th className="p-3.5">Designator</th>
-                    <th className="p-3.5">Circuit Symbol</th>
-                    <th className="p-3.5">Category</th>
-                    <th className="p-3.5">Sheet</th>
-                    <th className="p-3.5">Accurate Node Reference</th>
-                    <th className="p-3.5">Evidence</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/80 font-mono">
-                  {componentsDetected.map((comp: any, idx: number) => (
-                    <tr key={`comp-${idx}`} className="hover:bg-slate-900/50 transition-colors">
-                      <td className="p-3.5 font-bold text-cyan-400">{comp.designator}</td>
-                      <td className="p-3.5 text-slate-200">{comp.symbol_name}</td>
-                      <td className="p-3.5">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
-                          {comp.category}
-                        </span>
-                      </td>
-                      <td className="p-3.5 text-slate-400">{comp.sheet}</td>
-                      <td className="p-3.5 text-amber-300 text-[11px]">{comp.node_ref}</td>
-                      <td className="p-3.5 text-slate-400 text-[11px]">{comp.evidence || "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="p-8 text-center text-slate-400 font-mono text-xs">
-              Upload Input PDF and Output SVG/JPG package to populate component symbol inventory.
-            </div>
-          )}
+          {(() => {
+            const readableComponents = componentsDetected.filter(
+              (c: any) => /^[\x20-\x7E]+$/.test(String(c?.designator || "").trim())
+            );
+            const filteredBinaryCount = componentsDetected.length - readableComponents.length;
+            return readableComponents.length > 0 || filteredBinaryCount > 0 ? (
+              <div className="overflow-x-auto">
+                {filteredBinaryCount > 0 && (
+                  <div className="px-4 py-2.5 bg-amber-950/40 border-b border-amber-500/30 text-amber-200 text-xs font-mono">
+                    Hid {filteredBinaryCount} unreadable compressed-PDF token(s) from an older run. Re-run QC to generate clean symbol and node references.
+                  </div>
+                )}
+                {readableComponents.length > 0 ? (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-900/90 text-slate-400 uppercase font-mono text-[10px] border-b border-slate-800">
+                      <tr>
+                        <th className="p-3.5">Designator</th>
+                        <th className="p-3.5">Circuit Symbol</th>
+                        <th className="p-3.5">Category</th>
+                        <th className="p-3.5">Sheet</th>
+                        <th className="p-3.5">Accurate Node Reference</th>
+                        <th className="p-3.5">Evidence</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80 font-mono">
+                      {readableComponents.map((comp: any, idx: number) => {
+                        const rawRef = String(comp.node_ref || "").trim();
+                        const legacyColonRef = comp.sheet && rawRef === `${comp.sheet}:${comp.designator}`;
+                        const readableNodeRef =
+                          !rawRef || legacyColonRef
+                            ? `Sheet ${comp.sheet || "1"} — ${comp.symbol_name || "Component"} [${comp.designator}]`
+                            : rawRef;
+                        const cleanEvidence = /^[\x20-\x7E]*$/.test(String(comp.evidence || ""))
+                          ? comp.evidence
+                          : "—";
+                        return (
+                          <tr key={`comp-${idx}`} className="hover:bg-slate-900/50 transition-colors">
+                            <td className="p-3.5 font-bold text-cyan-400">{comp.designator}</td>
+                            <td className="p-3.5 text-slate-200">{comp.symbol_name}</td>
+                            <td className="p-3.5">
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                                {comp.category}
+                              </span>
+                            </td>
+                            <td className="p-3.5 text-slate-400">{comp.sheet}</td>
+                            <td className="p-3.5 text-amber-300 text-[11px]">{readableNodeRef}</td>
+                            <td className="p-3.5 text-slate-400 text-[11px]">{cleanEvidence || "—"}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                ) : (
+                  <div className="p-8 text-center text-slate-400 font-mono text-xs">
+                    No readable circuit symbols could be decoded from this compressed PDF upload alone. Upload vector SVG sheets or analyze via the Python PyMuPDF service and re-run QC.
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-8 text-center text-slate-400 font-mono text-xs">
+                Upload Input PDF and Output SVG/JPG package to populate component symbol inventory.
+              </div>
+            );
+          })()}
         </div>
       </div>
     )}

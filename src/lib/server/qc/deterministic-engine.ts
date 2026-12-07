@@ -39,66 +39,95 @@ function isValidColour(code: string): boolean {
   return parts.every((p) => KNOWN_COLOURS.has(p.trim()));
 }
 
+function isCleanPrintableAscii(s: string): boolean {
+  if (!s) return false;
+  const trimmed = s.trim();
+  if (trimmed.length < 2 || trimmed.length > 120) return false;
+  // Reject non-ASCII mojibake or control bytes from compressed PDF streams
+  if (/[^\x20-\x7E]/.test(trimmed)) return false;
+  if (!/[A-Za-z0-9]/.test(trimmed)) return false;
+  // Reject PDF object/xref metadata internals
+  if (
+    /^\/[A-Za-z0-9_-]+$/.test(trimmed) ||
+    /\b(?:endstream|endobj|xref|trailer|startxref|FlateDecode|FontDescriptor|CIDFont|MediaBox)\b/i.test(trimmed) ||
+    /^\d{10}\s+\d{5}\s+[nf]$/.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Extracts raw ASCII/UTF-8 strings from binary PDF, FlateDecode streams, or SVG stream.
+ * Extracts readable ASCII strings from decompressed PDF text streams, SVG text elements, or plain text.
+ * Never scans raw FlateDecode/font binary streams directly.
  */
 function extractTextLinesFromBuffer(buffer: Buffer): string[] {
-  const content = buffer.toString("binary");
+  const head = buffer.subarray(0, 8).toString("ascii");
+  const isPdf = head.startsWith("%PDF");
+  const content = buffer.toString("latin1");
   const lines = new Set<string>();
-
-  // 1. Match text in PDF strings: (Text) or /Text
   const pdfStringRegex = /\(([^()]{2,120})\)/g;
-  let match;
-  while ((match = pdfStringRegex.exec(content)) !== null) {
-    const raw = match[1].replace(/\\([()\\])/g, "$1").trim();
-    if (raw.length >= 2 && /[A-Za-z0-9]/.test(raw)) {
-      lines.add(raw);
-    }
-  }
+  let match: RegExpExecArray | null;
 
-  // 2. Decompress PDF streams (FlateDecode)
-  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  let streamCount = 0;
-  while ((match = streamRegex.exec(content)) !== null && streamCount < 60) {
-    streamCount++;
-    const streamData = Buffer.from(match[1], "binary");
-    let uncompressed: Buffer | null = null;
-    try {
-      uncompressed = zlib.inflateSync(streamData);
-    } catch {
+  if (isPdf) {
+    // 1. Decompress PDF FlateDecode streams and read printable text strings from text operators
+    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let streamCount = 0;
+    while ((match = streamRegex.exec(content)) !== null && streamCount < 120) {
+      streamCount++;
+      const streamData = Buffer.from(match[1], "latin1");
+      let uncompressed: Buffer | null = null;
       try {
-        uncompressed = zlib.inflateRawSync(streamData);
+        uncompressed = zlib.inflateSync(streamData);
       } catch {
-        // Not a standard zlib stream
+        try {
+          uncompressed = zlib.inflateRawSync(streamData);
+        } catch {
+          // Not a zlib content stream (e.g. embedded raster JPEG / font stream)
+        }
       }
-    }
-    if (uncompressed) {
-      const s = uncompressed.toString("utf-8");
-      let sm;
-      while ((sm = pdfStringRegex.exec(s)) !== null) {
-        const raw = sm[1].replace(/\\([()\\])/g, "$1").trim();
-        if (raw.length >= 2 && /[A-Za-z0-9]/.test(raw)) {
-          lines.add(raw);
+      if (uncompressed) {
+        const s = uncompressed.toString("latin1");
+        let sm: RegExpExecArray | null;
+        pdfStringRegex.lastIndex = 0;
+        while ((sm = pdfStringRegex.exec(s)) !== null) {
+          const raw = sm[1].replace(/\\([()\\])/g, "$1").trim();
+          if (isCleanPrintableAscii(raw)) {
+            lines.add(raw);
+          }
         }
       }
     }
+
+    // 2. Also scan uncompressed PDF content outside binary `stream ... endstream` blocks
+    const outsideStreams = content.replace(/stream\r?\n[\s\S]*?\r?\nendstream/g, "\n");
+    pdfStringRegex.lastIndex = 0;
+    while ((match = pdfStringRegex.exec(outsideStreams)) !== null) {
+      const raw = match[1].replace(/\\([()\\])/g, "$1").trim();
+      if (isCleanPrintableAscii(raw)) {
+        lines.add(raw);
+      }
+    }
+    return Array.from(lines);
   }
 
-  // 3. Check for SVG <text> tags
-  const svgTextRegex = /<text[^>]*>([^<]+)<\/text>/g;
+  // 3. SVG <text> / <tspan> tags
+  const svgTextRegex = /<(?:text|tspan)[^>]*>([^<]+)<\/(?:text|tspan)>/g;
   while ((match = svgTextRegex.exec(content)) !== null) {
     const raw = match[1].trim();
-    if (raw.length >= 2) {
+    if (isCleanPrintableAscii(raw)) {
       lines.add(raw);
     }
   }
 
-  // 4. Plain newline split fallback
-  const plainText = buffer.toString("utf-8", 0, Math.min(buffer.length, 1_000_000));
-  for (const line of plainText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.length >= 3 && trimmed.length <= 120) {
-      lines.add(trimmed);
+  // 4. Plain UTF-8 text fallback ONLY for non-PDF text uploads (skip binary files with NUL bytes)
+  if (!buffer.includes(0)) {
+    const plainText = buffer.toString("utf-8", 0, Math.min(buffer.length, 1_000_000));
+    for (const line of plainText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length >= 3 && trimmed.length <= 120 && isCleanPrintableAscii(trimmed)) {
+        lines.add(trimmed);
+      }
     }
   }
 
@@ -638,11 +667,26 @@ interface DetectedComponentSymbol {
 }
 
 function classifyCircuitDesignator(token: string): { code: string; name: string; category: string } | null {
-  const clean = token.trim().toUpperCase().replace(/\([^)]*\)$/, "");
+  const raw = token.trim();
+  if (!/^[\x20-\x7E]{2,40}$/.test(raw)) return null;
+  const clean = raw.toUpperCase().replace(/\([^)]*\)$/, "").trim();
   if (!clean || clean.length < 2 || clean.length > 40) return null;
 
   if (clean.includes(":")) {
-    return { code: "CONNECTOR_ECU", name: "Harness Connector Cross-Reference", category: "Harness Connectors & ECUs" };
+    const colonIdx = clean.indexOf(":");
+    const lhs = clean.slice(0, colonIdx).trim();
+    const rhs = clean.slice(colonIdx + 1).trim();
+    if (
+      lhs &&
+      rhs &&
+      /^[A-Z0-9_-]{1,20}$/.test(rhs) &&
+      (classifyCircuitDesignator(lhs) !== null ||
+        /^(?:CECM|CMCU|RDU|CAC|CIC|CRMSU|CAAVM|CJST|CAS|FB1|CFB1)$/.test(lhs) ||
+        /^(?:CN|CA|CR|CK|CCR|CS|CB|CL|CD|F)-?\d+[A-Z0-9_-]*$/.test(lhs))
+    ) {
+      return { code: "CONNECTOR_ECU", name: "Harness Connector Cross-Reference", category: "Harness Connectors & ECUs" };
+    }
+    return null;
   }
   if (/^KL\d+[A-Z]?$/.test(clean) || ["VCC", "VDD", "+24V", "+12V", "+5V", "BAT", "BATTERY"].includes(clean)) {
     return { code: "DC_AC_SUPPLY", name: "DC / AC Power Supply & Rail", category: "Power Sources & Grounds" };
@@ -710,6 +754,7 @@ function detectComponentSymbolsFromLines(lines: string[], defaultSheet: string):
     }
     const tokens = [body, ...body.split(/[\s,;]+/)].filter(Boolean);
     for (const tok of tokens) {
+      if (!isCleanPrintableAscii(tok)) continue;
       const sym = classifyCircuitDesignator(tok);
       if (sym) {
         const key = `${sheet}:${tok.toUpperCase()}`;
@@ -721,7 +766,7 @@ function detectComponentSymbolsFromLines(lines: string[], defaultSheet: string):
             symbol_name: sym.name,
             category: sym.category,
             sheet,
-            node_ref: `${sheet}:${tok}`,
+            node_ref: `${sheet} — ${sym.name} [${tok}]`,
             source_type: "vector_text",
             evidence: raw.trim(),
           });

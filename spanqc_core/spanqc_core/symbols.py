@@ -236,14 +236,28 @@ def _local_tag(tag: str) -> str:
 
 def classify_designator(token: str) -> Optional[SymbolSpec]:
     """Match a schematic token (e.g. 'CR7', 'F1', 'CN-93', 'DZ2', 'M1', 'KL30') to a SymbolSpec."""
+    if not token or not token.isascii() or not token.isprintable():
+        return None
     clean = token.strip().upper()
     if not clean:
         return None
     # Strip pin suffix like CA30:CN-93(4) -> inspect primary and connector parts
     base = re.sub(r"\([^)]*\)$", "", clean).strip()
     if ":" in base:
-        # Connector cross-ref (e.g. CECM:CN-93)
-        return SYMBOL_CATALOG["CONNECTOR_ECU"]
+        lhs, rhs = base.split(":", 1)
+        lhs, rhs = lhs.strip(), rhs.strip()
+        if (
+            lhs
+            and rhs
+            and re.match(r"^[A-Z0-9_-]{1,20}$", rhs)
+            and (
+                classify_designator(lhs) is not None
+                or re.match(r"^(?:CECM|CMCU|RDU|CAC|CIC|CRMSU|CAAVM|CJST|CAS|FB1|CFB1)$", lhs)
+                or re.match(r"^(?:CN|CA|CR|CK|CCR|CS|CB|CL|CD|F)-?\d+[A-Z0-9_-]*$", lhs)
+            )
+        ):
+            return SYMBOL_CATALOG["CONNECTOR_ECU"]
+        return None
 
     if re.match(r"^KL\d+[A-Z]?$", base):
         return SYMBOL_CATALOG["DC_AC_SUPPLY"]
@@ -319,7 +333,7 @@ def detect_components_from_text_lines(lines: Sequence[str], sheet_name: str = "S
                         symbol_name=spec.name,
                         category=spec.category.value,
                         sheet=active_sheet,
-                        node_ref=f"{active_sheet}:{tok}",
+                        node_ref=f"{active_sheet} — {spec.name} [{tok}]",
                         evidence=raw_line.strip(),
                         source_type="text",
                     ))
@@ -383,7 +397,7 @@ def detect_components_from_svg(svg_bytes_or_str: bytes | str, sheet_name: str = 
                                 symbol_name=spec.name,
                                 category=spec.category.value,
                                 sheet=sheet_name,
-                                node_ref=f"{sheet_name} <{tag} id='{el_id}'>",
+                                node_ref=f"{sheet_name} — {spec.name} [{tok}] (SVG element <{tag} id='{el_id}'>)",
                                 evidence=f"SVG symbol element {tag} ({attr_val})",
                                 source_type="svg_geometry",
                             ))
@@ -413,7 +427,7 @@ def detect_components_from_svg(svg_bytes_or_str: bytes | str, sheet_name: str = 
                             symbol_name=spec.name,
                             category=spec.category.value,
                             sheet=sheet_name,
-                            node_ref=f"{sheet_name} @ ({x},{y}) [{tok_clean}]",
+                            node_ref=f"{sheet_name} — {spec.name} [{tok_clean}] at drawing position ({x}, {y})",
                             evidence=txt,
                             source_type="svg_text",
                         ))
