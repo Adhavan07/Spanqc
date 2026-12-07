@@ -172,7 +172,7 @@ function verifyEvidenceSupportsWire(wire: WireItem): {
 }
 
 /**
- * Extracts wire labels under deterministic rule verification:
+ * Extracts wire labels from sheet text lines using strict token rules.
  * Matches automotive (N93xx, Wxx), industrial (122A, 42), and dual-rail identifiers.
  */
 function extractWireLabels(lines: string[]): {

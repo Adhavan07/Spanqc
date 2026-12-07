@@ -176,9 +176,128 @@ def _parse_code_tokens(raw_text: str, allow_single_int: bool = False) -> Optiona
     return None
 
 
+_TITLE_LABEL_RE = re.compile(
+    r"\b(?:SHEET(?:\s*NO\.?)?|DWG(?:\s*NO\.?)?|DRAWING(?:\s*NO\.?)?|PAGE(?:\s*NO\.?)?|TITLE)\b",
+    re.I,
+)
+_CROSS_REF_RE = re.compile(r"\b(?:REF|SEE|TO|FROM)\b", re.I)
+
+
+def _ident_norm(code: str) -> str:
+    return re.sub(r"[\s_]+", "", code or "").upper()
+
+
+def _ident_match(a_mod: str, a_code: str, b_mod: str, b_code: str) -> bool:
+    if a_mod != b_mod:
+        return False
+    na, nb = _ident_norm(a_code), _ident_norm(b_code)
+    return bool(na and nb and (na == nb or na.endswith(nb) or nb.endswith(na)))
+
+
+def extract_title_block_candidates(
+    geometry: Optional[Dict[str, Any]],
+    fallback_name: str = "",
+) -> List[Dict[str, Any]]:
+    """Return distinct candidate sheet codes in the bottom-right title-block corner
+    (right 35%, bottom 15%), ranked by title label ('SHEET'/'DWG NO.'), font size,
+    non-cross-reference text, and filename tie-breaking — NOT proximity to border."""
+    if not geometry:
+        return []
+    text_items = geometry.get("text_items") or []
+    if not text_items:
+        return []
+    text_sizes = geometry.get("text_sizes") or []
+    w = float(geometry.get("width") or 0.0)
+    h = float(geometry.get("height") or 0.0)
+    if w <= 0 or h <= 0:
+        xs = [float(it[0]) for it in text_items] + [float(pt[0]) for seg in (geometry.get("segments") or []) for pt in seg]
+        ys = [float(it[1]) for it in text_items] + [float(pt[1]) for seg in (geometry.get("segments") or []) for pt in seg]
+        w = max(xs, default=0.0)
+        h = max(ys, default=0.0)
+    if w <= 0 or h <= 0:
+        return []
+
+    tb_rows: List[Tuple[float, float, str, float]] = []
+    for idx, it in enumerate(text_items):
+        x, y, txt = float(it[0]), float(it[1]), str(it[2])
+        if x >= 0.65 * w and y >= 0.85 * h:
+            fs = float(it[3]) if len(it) > 3 else (float(text_sizes[idx]) if idx < len(text_sizes) else 0.0)
+            tb_rows.append((x, y, txt, fs))
+    if not tb_rows:
+        return []
+
+    label_anchors = [
+        (ax, ay)
+        for ax, ay, atxt, _ in tb_rows
+        if _TITLE_LABEL_RE.search(atxt) and not _parse_code_tokens(atxt, allow_single_int=False)
+    ]
+    fn_hit = _parse_code_tokens(fallback_name or "", allow_single_int=False)
+
+    # Match each title label anchor ('SHEET', 'DWG NO.', ...) to its single closest nearby code
+    parsed_rows = []
+    for x, y, txt, fs in tb_rows:
+        hit = _parse_code_tokens(txt, allow_single_int=False)
+        if hit:
+            parsed_rows.append((x, y, txt, fs, hit))
+
+    anchored_coords: Set[Tuple[float, float]] = set()
+    for ax, ay in label_anchors:
+        nearby = [
+            (
+                ((ax - px) / w) ** 2 + ((ay - py) / h) ** 2,
+                (px, py),
+            )
+            for px, py, _, _, _ in parsed_rows
+            if abs(ax - px) <= 0.15 * w and abs(ay - py) <= 0.06 * h
+        ]
+        if nearby:
+            nearby.sort(key=lambda item: item[0])
+            anchored_coords.add(nearby[0][1])
+
+    by_code: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for x, y, txt, fs, (mod_num, sheet_code) in parsed_rows:
+        has_label = bool(_TITLE_LABEL_RE.search(txt)) or (x, y) in anchored_coords
+        not_cross_ref = not bool(_CROSS_REF_RE.search(txt))
+        matches_fn = bool(fn_hit and _ident_match(mod_num, sheet_code, fn_hit[0], fn_hit[1]))
+        cand = {
+            "mod_num": mod_num,
+            "sheet_code": sheet_code,
+            "text": txt,
+            "font_size": fs,
+            "has_label": has_label,
+            "not_cross_ref": not_cross_ref,
+            "matches_filename": matches_fn,
+        }
+        key = (mod_num, _ident_norm(sheet_code))
+        prev = by_code.get(key)
+        score_cur = (1 if has_label else 0, round(fs, 1), 1 if not_cross_ref else 0, 1 if matches_fn else 0)
+        if prev is None or score_cur > (
+            1 if prev["has_label"] else 0,
+            round(prev["font_size"], 1),
+            1 if prev["not_cross_ref"] else 0,
+            1 if prev["matches_filename"] else 0,
+        ):
+            by_code[key] = cand
+
+    candidates = list(by_code.values())
+    candidates.sort(
+        key=lambda c: (
+            1 if c["has_label"] else 0,
+            round(c["font_size"], 1),
+            1 if c["not_cross_ref"] else 0,
+            1 if c["matches_filename"] else 0,
+        ),
+        reverse=True,
+    )
+    return candidates
+
+
 def extract_title_block_text(geometry: Optional[Dict[str, Any]]) -> str:
     """Extract text items in the narrow bottom-right CAD title block (right 35%, bottom 15%),
-    ordered closest-to-corner first so nearby cross-references are not picked first."""
+    prioritizing labeled or larger-font title text over border cross-references."""
+    cands = extract_title_block_candidates(geometry)
+    if cands:
+        return "\n".join(c["text"] for c in cands)
     if not geometry:
         return ""
     text_items = geometry.get("text_items") or []
@@ -193,13 +312,7 @@ def extract_title_block_text(geometry: Optional[Dict[str, Any]]) -> str:
         h = max(ys, default=0.0)
     if w <= 0 or h <= 0:
         return ""
-    tb_items = [it for it in text_items if float(it[0]) >= 0.65 * w and float(it[1]) >= 0.85 * h]
-    tb_items.sort(
-        key=lambda it: (
-            (max(0.0, w - float(it[0])) / w) ** 2 + (max(0.0, h - float(it[1])) / h) ** 2
-        )
-    )
-    return "\n".join(str(it[2]) for it in tb_items)
+    return "\n".join(str(it[2]) for it in text_items if float(it[0]) >= 0.65 * w and float(it[1]) >= 0.85 * h)
 
 
 def extract_module_and_sheet_code(
@@ -207,17 +320,11 @@ def extract_module_and_sheet_code(
     fallback_name: str = "",
     geometry: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
-    """Identify primary module number and sheet code: bottom-right title block (nearest corner) first, then page lines, then filename."""
-    # 1. Bottom-right title block region (preferred authoritative source, nearest-corner item first)
-    tb_text = extract_title_block_text(geometry)
-    if tb_text:
-        for tb_line in tb_text.splitlines():
-            hit = _parse_code_tokens(tb_line, allow_single_int=False)
-            if hit:
-                return hit
-        hit = _parse_code_tokens(tb_text, allow_single_int=False)
-        if hit:
-            return hit
+    """Identify primary module number and sheet code: bottom-right title block (by label/font/filename tie-break) first, then page lines, then filename."""
+    # 1. Bottom-right title block region (preferred authoritative source)
+    cands = extract_title_block_candidates(geometry, fallback_name=fallback_name)
+    if cands:
+        return cands[0]["mod_num"], cands[0]["sheet_code"]
 
     # 2. Explicit page header / drawing text lines
     lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
@@ -289,11 +396,13 @@ def run_hierarchical_segmentation_and_tracing(
     for page in input_pages:
         pnum = int(page.get("page_number") or 1)
         pname = str(page.get("name") or f"Page {pnum}")
+        fname_hint = str(page.get("filename_hint") or "")
         text_raw = str(page.get("text_raw") or "")
         lines = [l.strip() for l in text_raw.splitlines() if l.strip()]
 
         geom = page.get("geometry") or {}
-        mod_num, sheet_code = extract_module_and_sheet_code(text_raw, pname, geometry=geom)
+        tb_fallback = f"{pname} {fname_hint}".strip() if fname_hint else pname
+        mod_num, sheet_code = extract_module_and_sheet_code(text_raw, tb_fallback, geometry=geom)
         func_seg = classify_sheet_segment(sheet_code, text_raw)
         page_comps = detect_components_from_text_lines(lines, sheet_name=f"Page {pnum} ({sheet_code})")
         mod_title = derive_module_title(mod_num, sheet_code, func_seg, [pc.designator for pc in page_comps])
@@ -343,7 +452,8 @@ def run_hierarchical_segmentation_and_tracing(
             geom_net_points.setdefault(_gfind(s_idx), []).extend((pa, pb))
 
         if geom_texts:
-            for gx, gy, gt in geom_texts:
+            for item in geom_texts:
+                gx, gy, gt = item[0], item[1], item[2]
                 for gtok in re.split(r"[\s,;]+", gt):
                     gtok_c = gtok.strip()
                     if classify_designator(gtok_c):
@@ -366,16 +476,18 @@ def run_hierarchical_segmentation_and_tracing(
                 return "unknown", "unknown", False
 
             candidate_idx = None
-            for idx_g, (gx, gy, gt) in enumerate(geom_texts):
+            for idx_g, item in enumerate(geom_texts):
                 if idx_g in used_geom_text_indices:
                     continue
+                gt = item[2]
                 if gt == line_txt or line_txt in gt:
                     candidate_idx = idx_g
                     break
             if candidate_idx is None and wire_no_tok:
-                for idx_g, (gx, gy, gt) in enumerate(geom_texts):
+                for idx_g, item in enumerate(geom_texts):
                     if idx_g in used_geom_text_indices:
                         continue
+                    gt = item[2]
                     if re.search(rf"\b{re.escape(wire_no_tok)}\b", gt):
                         candidate_idx = idx_g
                         break

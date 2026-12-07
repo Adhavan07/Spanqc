@@ -13,13 +13,14 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
 
 from . import __version__
 from .classify import ComponentIndex, classify_destination
 from .comparator import analyze_output_package
 from .extract import AnthropicClient, ExtractionClient, extract_sheet
 from .fontcheck import check_fonts
+from .report import build_report, export_csv_report
 from .rules import Expected, Observation, evaluate, FAIL, PASS, REVIEW, _finding
 from .score import calculate_compliance_score
 from .segmenter import run_hierarchical_segmentation_and_tracing
@@ -59,24 +60,36 @@ def _extract_pdf_page_geometry(page) -> dict:
         pass
 
     text_items = []
+    text_sizes = []
     try:
         tdict = page.get_text("dict")
         for blk in tdict.get("blocks", ()):
             if blk.get("type") != 0:
                 continue
             for ln in blk.get("lines", ()):
-                txt = "".join(sp.get("text", "") for sp in ln.get("spans", ())).strip()
+                spans = ln.get("spans") or ()
+                txt = "".join(sp.get("text", "") for sp in spans).strip()
                 if not txt:
                     continue
                 bbox = ln.get("bbox")
                 if bbox and len(bbox) == 4:
                     cx = 0.5 * (float(bbox[0]) + float(bbox[2]))
                     cy = 0.5 * (float(bbox[1]) + float(bbox[3]))
+                    fs = max((float(sp.get("size") or 0.0) for sp in spans), default=0.0)
+                    if fs <= 0.0:
+                        fs = max(0.0, float(bbox[3]) - float(bbox[1]))
                     text_items.append((cx, cy, txt))
+                    text_sizes.append(fs)
     except Exception:
         pass
 
-    return {"segments": segs, "text_items": text_items, "width": float(page.rect.width), "height": float(page.rect.height)}
+    return {
+        "segments": segs,
+        "text_items": text_items,
+        "text_sizes": text_sizes,
+        "width": float(page.rect.width),
+        "height": float(page.rect.height),
+    }
 
 
 def _dedup_findings(findings_list: List[dict]) -> List[dict]:
@@ -451,24 +464,32 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
         overall, findings = evaluate(observations, expected, specification_is_complete=specification_is_complete,
                                      total_pages=len(pages), processed_pages=processed, failed_pages=failed)
 
-        # Check title-block vs filename module/sheet disagreement (Issue #5)
-        from .segmenter import extract_title_block_text, _parse_code_tokens
+        # Check title-block ambiguity & title-block vs filename disagreement (Issues #5)
+        from .segmenter import extract_title_block_candidates, _parse_code_tokens, _ident_match
         for n_pg, pg_obj in enumerate(pages, start=1):
             geom_obj = getattr(pg_obj, "geometry", None)
-            tb_txt = extract_title_block_text(geom_obj)
-            tb_hit = None
-            if tb_txt:
-                for tb_line in tb_txt.splitlines():
-                    tb_hit = _parse_code_tokens(tb_line, allow_single_int=False)
-                    if tb_hit:
-                        break
-                if not tb_hit:
-                    tb_hit = _parse_code_tokens(tb_txt, allow_single_int=False)
+            fn_str = f"{getattr(pg_obj, 'name', '')} {file.filename or ''}".strip()
+            cands = extract_title_block_candidates(geom_obj, fallback_name=fn_str)
+            if len(cands) > 1:
+                cand_desc = ", ".join(
+                    f"{c['sheet_code']} ({c['font_size']:.1f}pt)" if c.get("font_size") else c["sheet_code"]
+                    for c in cands
+                )
+                extra_findings.append(_finding(
+                    "LMS-15", "Ambiguous Title Block Sheet Code", REVIEW,
+                    f"Page {n_pg}: multiple candidate codes in title-block corner ({', '.join(c['sheet_code'] for c in cands)})",
+                    "More than one sheet/module code appeared inside the bottom-right corner; review selected sheet identity.",
+                    expected=f"Single unambiguous sheet code (selected '{cands[0]['sheet_code']}')",
+                    detected=cand_desc,
+                    evidence=f"TitleBlockCandidates={cand_desc}",
+                    page=n_pg,
+                ))
+            tb_hit = (cands[0]["mod_num"], cands[0]["sheet_code"]) if cands else None
             fn_hit = (
                 _parse_code_tokens(getattr(pg_obj, "name", "") or "", allow_single_int=False)
                 or _parse_code_tokens(file.filename or "", allow_single_int=False)
             )
-            if tb_hit and fn_hit and (tb_hit[0] != fn_hit[0] or tb_hit[1].upper() != fn_hit[1].upper()):
+            if tb_hit and fn_hit and not _ident_match(tb_hit[0], tb_hit[1], fn_hit[0], fn_hit[1]):
                 extra_findings.append(_finding(
                     "LMS-14", "Title Block / Filename Mismatch", REVIEW,
                     f"Page {n_pg}: title block '{tb_hit[1]}' disagrees with filename '{fn_hit[1]}'",
@@ -549,6 +570,7 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
             {
                 "page_number": idx + 1,
                 "name": getattr(pg, "name", f"Page {idx + 1}"),
+                "filename_hint": file.filename or "",
                 "text_raw": (
                     getattr(pg, "text_raw", None)
                     or "\n".join(o.evidence for o in observations if o.page == idx + 1 and o.evidence)
@@ -625,6 +647,82 @@ def create_app(client_factory: Optional[Callable[[], ExtractionClient]] = None) 
             "failed_page_numbers": failed,
             "disclaimer": "Machine result only: candidate AI transcription checked by deterministic rules. A human reviewer must sign off.",
         }
+
+    @app.post("/api/v1/export/excel")
+    async def export_excel(report: dict = Body(...)):
+        """Generate and stream the Python multi-tab Excel QC workbook from an analysis report."""
+        findings_in = report.get("rule_findings") or report.get("findings") or []
+        raw_obs = report.get("candidate_observations") or []
+        obs = [
+            Observation(
+                wire_no=o.get("wire_no"),
+                colour=o.get("colour") or "",
+                size=o.get("size"),
+                source=o.get("source"),
+                destination=o.get("destination"),
+                confidence=float(o.get("confidence", 0.0)),
+                evidence=o.get("evidence") or "",
+                page=int(o.get("page", 1)),
+            )
+            for o in raw_obs if isinstance(o, dict)
+        ]
+        comps = report.get("components_detected") or []
+        idx = ComponentIndex.from_detected(
+            in_scope=[c["designator"] for c in comps if isinstance(c, dict) and c.get("designator")]
+        )
+        doc_name = str(report.get("document_name") or "document.pdf")
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", doc_name.rsplit(".", 1)[0]) or "report"
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("wb", suffix=".xlsx", delete=False) as tf:
+                tmp_path = tf.name
+            build_report(
+                tmp_path,
+                overall=str(report.get("overall_outcome") or "REVIEW"),
+                findings=findings_in,
+                observations=obs,
+                index=idx,
+                prompt_version=str(report.get("prompt_version") or "extract_v1"),
+                model=str(report.get("model_used") or "unknown"),
+                document=doc_name,
+                sha256=str(report.get("sha256_hash") or "N/A"),
+                pages=(
+                    int(report.get("processed_page_count") or 1),
+                    int(report.get("total_page_count") or 1),
+                ),
+                uncertain=report.get("flagged_gaps") or (),
+                applicable_standard=str(report.get("standard") or "SPANQC Tech Pub"),
+                detected_components=comps,
+                segmentation_pipeline=report.get("segmentation_pipeline"),
+            )
+            xlsx_bytes = open(tmp_path, "rb").read()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{safe_stem}_QC_Report.xlsx"'},
+        )
+
+    @app.post("/api/v1/export/csv")
+    async def export_csv(report: dict = Body(...)):
+        """Generate and stream the Python CSV QC report from an analysis report."""
+        findings_in = report.get("rule_findings") or report.get("findings") or []
+        doc_name = str(report.get("document_name") or "document.pdf")
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", doc_name.rsplit(".", 1)[0]) or "report"
+        csv_text = export_csv_report(
+            findings_in,
+            document=doc_name,
+            applicable_standard=str(report.get("standard") or "SPANQC Tech Pub"),
+            quality_score=int(report.get("quality_score") or 0),
+            overall_outcome=str(report.get("overall_outcome") or "REVIEW"),
+        )
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_stem}_QC_Report.csv"'},
+        )
 
     return app
 

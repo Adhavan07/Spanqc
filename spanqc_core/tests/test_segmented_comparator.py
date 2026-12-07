@@ -369,3 +369,95 @@ def test_narrow_title_block_nearest_corner_and_strict_confirmed_fine(tmp_path):
     csv_out = export_csv_report(lms13, document="INPUT.pdf", quality_score=0, overall_outcome="NOT_VERIFIED")
     assert "NOT VERIFIED" in csv_out
 
+
+def test_title_block_font_label_filename_disambiguation_and_api_exports(png_bytes):
+    import io, zipfile
+    import pymupdf
+    from fastapi.testclient import TestClient
+    from openpyxl import load_workbook
+    from spanqc_core.api import create_app
+    from spanqc_core.segmenter import extract_module_and_sheet_code, extract_title_block_candidates
+
+    # 1. Cross-ref 4-2 sits 57px from corner (small 7pt), real title "1 FB1-1" sits 134px away (14pt)
+    geom_font = {
+        "width": 1000.0,
+        "height": 800.0,
+        "segments": [],
+        "text_items": [
+            (960.0, 758.0, "4-2"),
+            (880.0, 740.0, "1 FB1-1"),
+        ],
+        "text_sizes": [7.0, 14.0],
+    }
+    cands = extract_title_block_candidates(geom_font, fallback_name="Page 1")
+    assert len(cands) == 2
+    assert cands[0]["sheet_code"] == "1 FB1-1"
+    assert extract_module_and_sheet_code("", fallback_name="Page 1", geometry=geom_font) == ("1", "1 FB1-1")
+
+    # 2. Label anchor ("DWG NO.") wins when adjacent to title code
+    geom_label = {
+        "width": 1000.0,
+        "height": 800.0,
+        "segments": [],
+        "text_items": [
+            (960.0, 758.0, "4-2"),
+            (840.0, 740.0, "DWG NO."),
+            (900.0, 740.0, "2-5"),
+        ],
+        "text_sizes": [10.0, 10.0, 10.0],
+    }
+    assert extract_module_and_sheet_code("", fallback_name="Page 1", geometry=geom_label) == ("2", "2-5")
+
+    # 3. Filename breaks exact tie when no label or font-size difference exists
+    geom_tie = {
+        "width": 1000.0,
+        "height": 800.0,
+        "segments": [],
+        "text_items": [
+            (960.0, 758.0, "4-2"),
+            (880.0, 740.0, "1 FB1-1"),
+        ],
+        "text_sizes": [10.0, 10.0],
+    }
+    assert extract_module_and_sheet_code("", fallback_name="FB1-1.pdf", geometry=geom_tie) == ("1", "1 FB1-1")
+
+    # 4. Real PyMuPDF PDF with ambiguous corner candidates raises LMS-15 REVIEW finding listing both,
+    # picks 1 FB1-1 via larger font size, and reaches /api/v1/export/excel & /api/v1/export/csv
+    pdf_doc = pymupdf.open()
+    pg = pdf_doc.new_page(width=1000, height=800)
+    pg.insert_text((200, 200), "122A WH 1.5", fontsize=10)
+    pg.insert_text((870, 740), "DWG NO. 1 FB1-1", fontsize=14)
+    pg.insert_text((945, 760), "4-2", fontsize=7)
+    pdf_bytes = pdf_doc.tobytes()
+
+    zb = io.BytesIO()
+    with zipfile.ZipFile(zb, "w") as zf:
+        zf.writestr("1 FB1-1.png", png_bytes)
+
+    app = create_app(lambda: None)
+    client = TestClient(app)
+    res = client.post(
+        "/api/v1/analyze",
+        files={
+            "file": ("INPUT.pdf", pdf_bytes, "application/pdf"),
+            "output_file": ("OUTPUT.zip", zb.getvalue(), "application/zip"),
+        },
+    )
+    assert res.status_code == 200
+    rep = res.json()
+    assert rep["segmentation_pipeline"]["page_segments"][0]["sheet_code"] == "1 FB1-1"
+    lms15 = [f for f in rep["rule_findings"] if f["rule_id"] == "LMS-15"]
+    assert len(lms15) == 1
+    assert "1 FB1-1" in lms15[0]["detected_value"] and "4-2" in lms15[0]["detected_value"]
+    assert rep["overall_outcome"] == "NOT_VERIFIED"
+
+    r_xlsx = client.post("/api/v1/export/excel", json=rep)
+    assert r_xlsx.status_code == 200
+    wb = load_workbook(io.BytesIO(r_xlsx.content))
+    summary_text = " ".join(str(v) for row in wb["Summary"].iter_rows(values_only=True) for v in row if v is not None)
+    assert "NOT VERIFIED" in summary_text
+
+    r_csv = client.post("/api/v1/export/csv", json=rep)
+    assert r_csv.status_code == 200
+    assert "NOT VERIFIED" in r_csv.text
+
